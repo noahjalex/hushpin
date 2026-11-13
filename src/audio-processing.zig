@@ -18,9 +18,11 @@ const whisper_input_output = [_][]const u8{ "-ar", "16000", "-ac", "1", "-c:a", 
 /// Mixes system and microphone tracks with their requested relative offset into AAC audio.
 pub fn mixRecording(gpa: Allocator, io: Io, tracks: AudioTracks, output_path: []const u8) !void {
     try ensureDistinctOutput(io, output_path, &.{ tracks.system_path, tracks.microphone_path });
+
     const temporary_path = try temporaryPathWithExtension(gpa, io, output_path, "mix", ".m4a");
     defer gpa.free(temporary_path);
     defer deleteIfPresent(io, temporary_path);
+
     try runMix(gpa, io, tracks, &aac_output, temporary_path);
     try requireNonemptyFile(io, temporary_path);
     try publishNewFile(io, temporary_path, output_path);
@@ -31,15 +33,18 @@ pub fn transcribeRecording(gpa: Allocator, io: Io, audio_path: []const u8, model
     try ensureDistinctOutput(io, transcript_path, &.{ audio_path, model_path });
     try requireNonemptyFile(io, audio_path);
     if (!isNonemptyFile(io, model_path)) return error.ModelNotFound; // models are often symlinked
+
     const wav_path = try temporaryPathWithExtension(gpa, io, transcript_path, "whisper-input", ".wav");
     defer gpa.free(wav_path);
     defer deleteIfPresent(io, wav_path);
+
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     try argv.appendSlice(gpa, &.{ "ffmpeg", "-nostdin", "-y", "-i", audio_path });
     try argv.appendSlice(gpa, &whisper_input_output);
     try argv.append(gpa, wav_path);
     try runCommand(gpa, io, argv.items);
+
     const generated = try runWhisper(gpa, io, model_path, wav_path, transcript_path, true);
     defer gpa.free(generated);
     try requireNonemptyFile(io, generated);
@@ -52,9 +57,11 @@ pub fn transcribeLiveChunk(gpa: Allocator, io: Io, tracks: AudioTracks, model_pa
     defer gpa.free(wav_path);
     defer deleteIfPresent(io, wav_path);
     try runMix(gpa, io, tracks, &whisper_input_output, wav_path);
+
     const generated = try runWhisper(gpa, io, model_path, wav_path, scratch_path, false);
     defer gpa.free(generated);
     defer deleteIfPresent(io, generated);
+
     const text = try std.Io.Dir.cwd().readFileAlloc(io, generated, gpa, .limited(1024 * 1024));
     defer gpa.free(text);
     return cleanWhisperText(gpa, text);
@@ -64,6 +71,7 @@ pub fn transcribeLiveChunk(gpa: Allocator, io: Io, tracks: AudioTracks, model_pa
 pub fn cleanWhisperText(gpa: Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
+
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t");
@@ -72,6 +80,7 @@ pub fn cleanWhisperText(gpa: Allocator, text: []const u8) ![]u8 {
         if (out.items.len > 0) try out.append(gpa, ' ');
         try out.appendSlice(gpa, line);
     }
+
     return out.toOwnedSlice(gpa);
 }
 
@@ -79,6 +88,7 @@ fn runMix(gpa: Allocator, io: Io, tracks: AudioTracks, output_args: []const []co
     const offset_seconds = @as(f64, @floatFromInt(@abs(tracks.microphone_offset_ns))) / std.time.ns_per_s;
     const offset_arg = try std.fmt.allocPrint(gpa, "{d:.9}", .{offset_seconds});
     defer gpa.free(offset_arg);
+
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     if (tracks.microphone_offset_ns >= 0)
@@ -88,6 +98,7 @@ fn runMix(gpa: Allocator, io: Io, tracks: AudioTracks, output_args: []const []co
     try argv.appendSlice(gpa, &.{ "-filter_complex", mix_filter, "-map", "[a]" });
     try argv.appendSlice(gpa, output_args);
     try argv.append(gpa, output_path);
+
     try runCommand(gpa, io, argv.items);
 }
 
@@ -98,6 +109,7 @@ fn runWhisper(gpa: Allocator, io: Io, model_path: []const u8, wav_path: []const 
     const generated = try std.fmt.allocPrint(gpa, "{s}.txt", .{prefix});
     errdefer gpa.free(generated);
     errdefer deleteIfPresent(io, generated);
+
     if (timestamped) {
         const output = try runCommandOutput(gpa, io, &.{ "whisper-cli", "-np", "-m", model_path, "-f", wav_path });
         defer gpa.free(output);
@@ -105,6 +117,7 @@ fn runWhisper(gpa: Allocator, io: Io, model_path: []const u8, wav_path: []const 
     } else {
         try runCommand(gpa, io, &.{ "whisper-cli", "-np", "-m", model_path, "-f", wav_path, "-otxt", "-of", prefix });
     }
+
     return generated;
 }
 
@@ -117,6 +130,7 @@ fn runCommandOutput(gpa: Allocator, io: Io, argv: []const []const u8) ![]u8 {
     const result = try std.process.run(gpa, io, .{ .argv = argv, .stdout_limit = .limited(64 * 1024 * 1024), .stderr_limit = .limited(1024 * 1024) });
     errdefer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
+
     if (result.term != .exited or result.term.exited != 0) {
         std.debug.print("hushpin processing command {s} failed:\n{s}\n", .{ argv[0], result.stderr });
         return error.ProcessingCommandFailed;
@@ -160,9 +174,11 @@ pub fn deleteIfPresent(io: Io, path: []const u8) void {
 /// Writes owner-only bytes and renames them into place, replacing `destination` only when `replace` is set.
 pub fn writeFileAtomically(gpa: Allocator, io: Io, destination: []const u8, bytes: []const u8, replace: bool) !void {
     if (!replace and pathExists(io, destination)) return error.OutputAlreadyExists;
+
     const temporary_path = try temporarySiblingPath(gpa, io, destination, "write");
     defer gpa.free(temporary_path);
     defer deleteIfPresent(io, temporary_path);
+
     var file = try std.Io.Dir.cwd().createFile(io, temporary_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
     defer file.close(io);
     try file.writeStreamingAll(io, bytes);
@@ -180,6 +196,7 @@ test "whisper text joins speech lines and drops non-speech markers" {
     const text = try cleanWhisperText(gpa, " Does the recorder support\n audio export?\n\n [BLANK_AUDIO]\n (soft music)\n");
     defer gpa.free(text);
     try std.testing.expectEqualStrings("Does the recorder support audio export?", text);
+
     const silence = try cleanWhisperText(gpa, "\n [BLANK_AUDIO]\n");
     defer gpa.free(silence);
     try std.testing.expectEqual(@as(usize, 0), silence.len);
@@ -191,10 +208,12 @@ test "mix publishes new output and refuses to replace it" {
     const dir = ".zig-cache/hushpin-mix-test";
     std.Io.Dir.cwd().deleteTree(io, dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, dir);
+
     const system = dir ++ "/system.wav";
     const microphone = dir ++ "/microphone.wav";
     runCommand(gpa, io, &.{ "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", system }) catch return error.SkipZigTest;
     try runCommand(gpa, io, &.{ "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=1", microphone });
+
     const output = dir ++ "/mixed.m4a";
     try mixRecording(gpa, io, .{ .system_path = system, .microphone_path = microphone }, output);
     try std.testing.expect(isNonemptyFile(io, output));

@@ -77,6 +77,7 @@ pub fn deinitRecordingCore(core: *RecordingCore) void {
 pub fn startSession(core: *RecordingCore, options: SessionOptions) !StartResult {
     const gpa = core.allocator;
     const io = core.io;
+
     if (options.live) {
         const model = options.live_model_path orelse return error.LiveModelRequired;
         if (!processing.isNonemptyFile(io, model)) return error.ModelNotFound;
@@ -87,6 +88,7 @@ pub fn startSession(core: *RecordingCore, options: SessionOptions) !StartResult 
     defer gpa.free(root_lock_path);
     const active_path = try std.fs.path.join(gpa, &.{ core.data_dir, "active-session.json" });
     defer gpa.free(active_path);
+
     var root_lock = try std.Io.Dir.cwd().createFile(io, root_lock_path, .{ .truncate = false, .permissions = .fromMode(0o600) });
     if (!try root_lock.tryLock(io, .exclusive)) {
         root_lock.close(io);
@@ -106,18 +108,23 @@ pub fn startSession(core: *RecordingCore, options: SessionOptions) !StartResult 
     errdefer gpa.free(session.directory);
     session.owner_lock = try state.acquireOwnerLock(gpa, io, session.directory, false);
     errdefer session.owner_lock.release(io);
+
     const marker = try std.fs.path.join(gpa, &.{ session.directory, ".hushpin-owned" });
     defer gpa.free(marker);
     try processing.writeFileAtomically(gpa, io, marker, "hushpin recording\n", false);
+
     const audio_dir = try std.fs.path.join(gpa, &.{ session.directory, "audio" });
     defer gpa.free(audio_dir);
     try std.Io.Dir.cwd().createDir(io, audio_dir, .fromMode(0o700));
+
     session.system_path = try std.fs.path.join(gpa, &.{ audio_dir, "system.caf" });
     errdefer gpa.free(session.system_path);
     session.microphone_path = try std.fs.path.join(gpa, &.{ audio_dir, "microphone.caf" });
     errdefer gpa.free(session.microphone_path);
+
     const log_path = try std.fs.path.join(gpa, &.{ session.directory, "recording.log" });
     defer gpa.free(log_path);
+
     var live_dir: ?[:0]u8 = null;
     defer if (live_dir) |path| gpa.free(path);
     if (options.live) {
@@ -172,6 +179,7 @@ pub fn startSession(core: *RecordingCore, options: SessionOptions) !StartResult 
         edit.snapshot().artifacts.log = log_path;
         try edit.commit();
     }
+
     session.root_lock = root_lock;
     session.monitor_thread = try std.Thread.spawn(.{}, Session.monitorLoop, .{session});
     if (session.live != null) session.live_thread = std.Thread.spawn(.{}, Session.liveLoop, .{session}) catch |err| {
@@ -187,14 +195,17 @@ pub fn stopSession(session: *Session) !CaptureResult {
     const gpa = session.core.allocator;
     const io = session.core.io;
     if (session.result) |result| return result;
+
     try session.editCapture(.stopping, null);
     var error_buffer: [512:0]u8 = @splat(0);
     if (!session.native_stopped) session.stop_failed = c.hushpin_capture_stop(session.capture, &error_buffer, error_buffer.len) != 0;
     session.native_stopped = true;
     const stop_failed = session.stop_failed;
+
     session.monitor_stop.store(true, .release);
     if (session.monitor_thread) |thread| thread.join();
     session.monitor_thread = null;
+
     {
         var edit = try state.beginEdit(gpa, io, session.directory);
         defer edit.deinit();
@@ -206,10 +217,12 @@ pub fn stopSession(session: *Session) !CaptureResult {
         try state.refreshArtifacts(edit.arena(), io, snapshot);
         try edit.commit();
     }
+
     session.releaseRootLock();
     session.capture_closed.store(true, .release);
     if (session.live_thread) |thread| thread.join();
     session.live_thread = null;
+
     var snapshot = try state.readSnapshot(gpa, io, session.directory);
     defer snapshot.deinit();
     session.owner_lock.release(io);
@@ -236,6 +249,7 @@ pub fn deinitSession(session: *Session) void {
     if (session.live_thread) |thread| thread.join();
     session.releaseRootLock();
     if (!session.owner_released) session.owner_lock.release(session.core.io);
+
     c.hushpin_capture_deinit(session.capture);
     if (session.live) |*live| live.deinit();
     gpa.free(session.system_path);
@@ -279,6 +293,7 @@ pub const Session = struct {
             processing.deleteIfPresent(session.core.io, path);
             session.core.allocator.free(path);
         }
+
         lock.unlock(session.core.io);
         lock.close(session.core.io);
         session.root_lock = null;
@@ -306,12 +321,14 @@ pub const Session = struct {
         var last_microphone: ?state.MicrophoneState = null;
         var last_pending: ?u64 = null;
         var failure_reported = false;
+
         while (!session.monitor_stop.load(.acquire)) : (io.sleep(.fromMilliseconds(250), .awake) catch {}) {
             const microphone: state.MicrophoneState = if (c.hushpin_capture_microphone_available(session.capture) != 0) .available else .unavailable;
             const capture_failed = c.hushpin_capture_state(session.capture) == c.HUSHPIN_CAPTURE_FAILED;
             const pending: ?u64 = if (session.live) |*live| live.pendingMs(@intCast(c.hushpin_capture_live_chunks_ready(session.capture))) else null;
             const report_failure = capture_failed and !failure_reported;
             if (microphone == last_microphone and std.meta.eql(pending, last_pending) and !report_failure) continue;
+
             var edit = state.beginEdit(session.core.allocator, io, session.directory) catch |err| {
                 reportPublishError(err);
                 continue;
@@ -325,10 +342,12 @@ pub const Session = struct {
                 snapshot.capture_error = .{ .message = "native capture stopped unexpectedly; see recording.log", .retryable = false };
                 std.debug.print("hushpin: capture failed; see recording.log. Stop the session to finalize retained audio.\n", .{});
             }
+
             edit.commit() catch |err| {
                 reportPublishError(err);
                 continue;
             };
+
             last_microphone = microphone;
             last_pending = pending;
             if (report_failure) failure_reported = true;
@@ -339,11 +358,13 @@ pub const Session = struct {
     fn liveLoop(session: *Session) void {
         const io = session.core.io;
         const live = &session.live.?;
+
         while (true) {
             if (c.hushpin_capture_live_failed(session.capture) != 0) {
                 session.editLive(.failed, .{ .message = "a live chunk could not be written; see recording.log. Durable audio is intact.", .retryable = false });
                 return;
             }
+
             const closed = session.capture_closed.load(.acquire); // read before the count so the final chunk is included
             const ready: u64 = @intCast(c.hushpin_capture_live_chunks_ready(session.capture));
             live.processReady(ready) catch |err| {
@@ -355,6 +376,7 @@ pub const Session = struct {
                 session.editLive(if (session.capture_closed.load(.acquire)) .draining else .running, null);
                 continue;
             };
+
             if (closed) {
                 session.editLive(.complete, null);
                 return;
@@ -416,6 +438,7 @@ pub const LiveProcessor = struct {
         defer gpa.free(microphone);
         const scratch = try std.fmt.allocPrint(gpa, "{s}/chunk-{d:0>6}", .{ live.chunk_dir, chunk });
         defer gpa.free(scratch);
+
         const stat = try std.Io.Dir.cwd().statFile(live.io, system, .{});
         const start_ms = (chunk - 1) * live.chunk_ms;
         const end_ms = start_ms + liveChunkDurationMs(stat.size);
@@ -433,8 +456,10 @@ pub const LiveProcessor = struct {
                 return err;
             };
         }
+
         // The chunk is now part of the in-memory transcript; a retry after a failed snapshot write skips it.
         live.processed.store(chunk, .release);
+
         var edit = try state.beginEdit(gpa, live.io, live.directory);
         defer edit.deinit();
         const snapshot = edit.snapshot();
@@ -445,6 +470,7 @@ pub const LiveProcessor = struct {
         snapshot.pending_audio_ms = (ready -| chunk) * live.chunk_ms;
         if (live.transcript_revision > 0) snapshot.artifacts.live_transcript = try state.sessionFile(edit.arena(), live.directory, "live-transcript.txt");
         try edit.commit();
+
         processing.deleteIfPresent(live.io, system);
         processing.deleteIfPresent(live.io, microphone);
     }
@@ -453,6 +479,7 @@ pub const LiveProcessor = struct {
         var out: std.Io.Writer.Allocating = .init(live.gpa);
         defer out.deinit();
         try state.writeLiveTranscript(&out.writer, std.fs.path.basename(live.directory), live.transcript_revision, live.segments.items);
+
         const path = try state.sessionFile(live.gpa, live.directory, "live-transcript.txt");
         defer live.gpa.free(path);
         try processing.writeFileAtomically(live.gpa, live.io, path, out.written(), true);
@@ -477,6 +504,7 @@ pub fn resolveSessionDirectory(core: *RecordingCore, session: []const u8) ![]u8 
     defer gpa.free(absolute);
     if (!isChildPath(core.data_dir, absolute) or std.mem.indexOfScalar(u8, absolute[core.data_dir.len + 1 ..], '/') != null) return error.UnownedSessionDirectory;
     if (parseRecordingDirectoryName(std.fs.path.basename(absolute)) == null) return error.UnownedSessionDirectory;
+
     const marker = try std.fs.path.join(gpa, &.{ absolute, ".hushpin-owned" });
     defer gpa.free(marker);
     processing.requireNonemptyFile(core.io, marker) catch return error.UnownedSessionDirectory;
@@ -506,12 +534,14 @@ pub fn finalizeTranscript(core: *RecordingCore, directory: []const u8, options: 
     const gpa = core.allocator;
     const io = core.io;
     if (!processing.isNonemptyFile(io, options.model_path)) return error.ModelNotFound;
+
     {
         var snapshot = try state.readSnapshot(gpa, io, directory);
         defer snapshot.deinit();
         const capturing = switch (snapshot.value.capture) { .starting, .recording, .stopping => true, else => false };
         if (capturing and try state.ownerAlive(gpa, io, directory)) return error.CaptureActive;
     }
+
     var owner_lock = try state.acquireOwnerLock(gpa, io, directory, true);
     defer owner_lock.release(io);
     {
@@ -522,6 +552,7 @@ pub fn finalizeTranscript(core: *RecordingCore, directory: []const u8, options: 
         edit.snapshot().owner_pid = std.c.getpid();
         try edit.commit();
     }
+
     const transcript = try std.fs.path.join(gpa, &.{ directory, "transcript.txt" });
     errdefer gpa.free(transcript);
     runFinalStages(core, directory, options.model_path, transcript) catch |err| {
@@ -533,6 +564,7 @@ pub fn finalizeTranscript(core: *RecordingCore, directory: []const u8, options: 
         try edit.commit();
         return err;
     };
+
     var edit = try state.beginEdit(gpa, io, directory);
     defer edit.deinit();
     edit.snapshot().final = .complete;
@@ -549,6 +581,7 @@ fn runFinalStages(core: *RecordingCore, directory: []const u8, model_path: []con
     defer gpa.free(microphone);
     const mixed = try std.fs.path.join(gpa, &.{ directory, "audio", "mixed.m4a" });
     defer gpa.free(mixed);
+
     if (processing.isNonemptyFile(core.io, transcript)) return;
     if (!processing.isNonemptyFile(core.io, mixed)) try mixRecording(core, .{ .system_path = system, .microphone_path = microphone }, mixed);
     try transcribeRecording(core, mixed, model_path, transcript);
@@ -560,6 +593,7 @@ pub fn cleanupSessionAudio(core: *RecordingCore, directory: []const u8) !void {
     const io = core.io;
     const owned = try resolveSessionDirectory(core, directory);
     defer gpa.free(owned);
+
     var owner_lock = state.acquireOwnerLock(gpa, io, owned, false) catch |err| return if (err == error.SessionBusy) error.SessionActive else err;
     defer owner_lock.release(io);
     {
@@ -567,9 +601,11 @@ pub fn cleanupSessionAudio(core: *RecordingCore, directory: []const u8) !void {
         defer snapshot.deinit();
         if (snapshot.value.final == .running) return error.SessionActive; // a finalizer exited mid-run; finish it first
     }
+
     const audio = try std.fs.path.join(gpa, &.{ owned, "audio" });
     defer gpa.free(audio);
     try std.Io.Dir.cwd().deleteTree(io, audio);
+
     var edit = try state.beginEdit(gpa, io, owned);
     defer edit.deinit();
     try state.refreshArtifacts(edit.arena(), io, edit.snapshot());
@@ -601,9 +637,11 @@ pub const RecordingFiles = struct {
 pub fn getRecentRecordings(core: *RecordingCore) ![]RecordingFiles {
     var dir = try std.Io.Dir.cwd().openDir(core.io, core.data_dir, .{ .iterate = true });
     defer dir.close(core.io);
+
     var recordings: std.ArrayList(RecordingFiles) = .empty;
     errdefer deinitRecordings(core, recordings.items);
     defer recordings.deinit(core.allocator);
+
     var iterator = dir.iterate();
     while (try iterator.next(core.io)) |entry| {
         if (entry.kind != .directory) continue;
@@ -616,6 +654,7 @@ pub fn getRecentRecordings(core: *RecordingCore) ![]RecordingFiles {
             core.allocator.free(directory);
             continue;
         }
+
         var files: RecordingFiles = .{ .directory = directory, .started_at_ns = started_at_ns };
         errdefer files.deinit(core.allocator);
         const locations = .{ "audio/system.caf", "audio/microphone.caf", "audio/mixed.m4a", "live-transcript.txt", "transcript.txt" };
@@ -625,11 +664,13 @@ pub fn getRecentRecordings(core: *RecordingCore) ![]RecordingFiles {
         }
         try recordings.append(core.allocator, files);
     }
+
     std.mem.sort(RecordingFiles, recordings.items, {}, struct {
         fn newerFirst(_: void, a: RecordingFiles, b: RecordingFiles) bool {
             return a.started_at_ns > b.started_at_ns;
         }
     }.newerFirst);
+
     return recordings.toOwnedSlice(core.allocator);
 }
 
@@ -653,6 +694,7 @@ fn createSessionDirectory(core: *RecordingCore) ![]u8 {
         };
         return path;
     }
+
     return error.RecordingDirectoryUnavailable;
 }
 

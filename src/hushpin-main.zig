@@ -19,13 +19,17 @@ const Cli = struct {
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     _ = c.umask(0o077); // recordings and transcripts are private, including files AVAssetWriter creates
+
     const all_args = try init.minimal.args.toSlice(init.arena.allocator());
     if (all_args.len < 2) return usage();
+
     const home = init.environ_map.get("HOME") orelse return error.HomeDirectoryUnavailable;
     const data_dir = if (init.environ_map.get("HUSHPIN_DATA_DIR")) |dir| try gpa.dupe(u8, dir) else try std.fs.path.join(gpa, &.{ home, ".local", "share", "hushpin" });
     defer gpa.free(data_dir);
+
     var recording_core = try core.initRecordingCore(gpa, init.io, data_dir);
     defer core.deinitRecordingCore(&recording_core);
+
     var cli: Cli = .{ .rc = &recording_core, .io = init.io, .arena = init.arena.allocator(), .home = home, .args = all_args[2..] };
     run(&cli, all_args[1]) catch |err| explainAndExit(&cli, err);
 }
@@ -36,6 +40,7 @@ fn run(cli: *Cli, command: []const u8) !void {
         .{ "watch", watch },       .{ "finish", finish },         .{ "cleanup", cleanup },
         .{ "mix", mix },           .{ "transcribe", transcribe },
     };
+
     inline for (commands) |entry| if (std.mem.eql(u8, command, entry[0])) return entry[1](cli);
     return usage();
 }
@@ -94,6 +99,7 @@ fn takeSession(cli: *Cli) ![]u8 {
         if (number == 0 or number > recordings.len) fail("No recording {d}. Run hushpin list.\n", .{number});
         return cli.rc.allocator.dupe(u8, recordings[number - 1].directory);
     }
+
     if (cli.args.len == 0) return error.Usage;
     const session = cli.args[0];
     cli.args = cli.args[1..];
@@ -142,15 +148,19 @@ fn record(cli: *Cli) !void {
     const chunk_option = try takeOption(cli, &.{"--chunk-seconds"});
     const model_option = try takeOption(cli, &.{"--live-model"});
     try noMoreArgs(cli);
+
     const chunk_seconds = if (chunk_option) |value| std.fmt.parseFloat(f64, value) catch return error.Usage else 5;
     if (!(chunk_seconds > 0)) return error.Usage;
+
     const model = try modelPath(cli, model_option, core.default_live_model_file);
     defer cli.rc.allocator.free(model);
+
     const session = try startOwnedSession(cli, .{ .live = live, .live_chunk_ms = @intFromFloat(chunk_seconds * 1000), .live_model_path = if (live) model else null });
     defer core.deinitSession(session);
     installStopSignals();
     try writeJsonLine(cli.io, session.descriptor());
     std.debug.print("Recording to {s}.\nPress Return or Ctrl-C to stop.{s}\nAttach elsewhere with: hushpin watch {s} --json\n", .{ session.directory, if (live) " Type retry and Return to retry failed live transcription." else "", session.sessionId() });
+
     var line: [256]u8 = undefined;
     while (!interrupted.load(.acquire)) {
         if (c.fgets(&line, line.len, c.stdin()) == null) {
@@ -161,6 +171,7 @@ fn record(cli: *Cli) !void {
             c.clearerr(c.stdin());
             continue;
         }
+
         const text = std.mem.trim(u8, std.mem.sliceTo(&line, 0), " \t\r\n");
         if (text.len == 0) break;
         if (std.mem.eql(u8, text, "retry")) {
@@ -168,6 +179,7 @@ fn record(cli: *Cli) !void {
             std.debug.print("live: {s}{s}\n", .{ @tagName(state), if (state == .failed) "; retrying" else "" });
         }
     }
+
     std.debug.print("Stopping{s}...\n", .{if (live) " and draining live transcription" else ""});
     const result = try core.stopSession(session);
     std.debug.print("capture: {s}\nlive: {s}\nsystem: {s}\nmicrophone: {s}\nNext: hushpin finish {s}\n", .{ @tagName(result.capture), @tagName(result.live), result.tracks.system_path, result.tracks.microphone_path, session.sessionId() });
@@ -177,10 +189,13 @@ fn record(cli: *Cli) !void {
 fn capture(cli: *Cli) !void {
     const seconds: u64 = if (cli.args.len > 0) std.fmt.parseInt(u64, cli.args[0], 10) catch return error.Usage else 5;
     if (cli.args.len > 1) return error.Usage;
+
     const session = try startOwnedSession(cli, .{});
     defer core.deinitSession(session);
+
     std.debug.print("recording {s} for {d}s\n", .{ session.directory, seconds });
     _ = c.sleep(@intCast(seconds));
+
     const result = try core.stopSession(session);
     std.debug.print("capture: {s}\nsystem: {s}\nmicrophone: {s}\n", .{ @tagName(result.capture), result.tracks.system_path, result.tracks.microphone_path });
 }
@@ -189,9 +204,11 @@ fn list(cli: *Cli) !void {
     try noMoreArgs(cli);
     const recordings = try core.getRecentRecordings(cli.rc);
     defer core.deinitRecordings(cli.rc, recordings);
+
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(cli.io, &buffer);
     const out = &stdout.interface;
+
     if (recordings.len == 0) try out.print("No recordings in {s}\n", .{cli.rc.data_dir});
     const now_ns = std.Io.Clock.real.now(cli.io).nanoseconds;
     for (recordings, 1..) |files, number| try writeRecordingLine(out, number, files, now_ns);
@@ -204,6 +221,7 @@ fn watch(cli: *Cli) !void {
     const directory = try takeSession(cli);
     defer cli.rc.allocator.free(directory);
     try noMoreArgs(cli);
+
     var subscription = core.subscribeSession(cli.rc, directory);
     while (subscription.next() catch |err| {
         if (err != error.OwnerLost) return err;
@@ -237,12 +255,15 @@ fn finish(cli: *Cli) !void {
     defer cli.rc.allocator.free(model);
     const directory = try takeSession(cli);
     defer cli.rc.allocator.free(directory);
+
     const output = try takeOutputPath(cli, directory, "transcript.txt");
     const canonical = try std.fs.path.join(cli.arena, &.{ directory, "transcript.txt" });
     const exporting = !std.mem.eql(u8, output, canonical);
     if (exporting) try core.processing.ensureDistinctOutput(cli.io, output, &.{});
+
     const transcript = try core.finalizeTranscript(cli.rc, directory, .{ .model_path = model });
     defer cli.rc.allocator.free(transcript);
+
     if (exporting) {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(cli.io, transcript, cli.rc.allocator, .limited(64 * 1024 * 1024));
         defer cli.rc.allocator.free(bytes);
@@ -255,6 +276,7 @@ fn cleanup(cli: *Cli) !void {
     const directory = try takeSession(cli);
     defer cli.rc.allocator.free(directory);
     try noMoreArgs(cli);
+
     try core.cleanupSessionAudio(cli.rc, directory);
     std.debug.print("removed audio from {s}; transcripts are kept\n", .{directory});
 }
@@ -269,10 +291,12 @@ fn mix(cli: *Cli) !void {
         defer allocator.free(system);
         const microphone = try std.fs.path.join(allocator, &.{ directory, "audio", "microphone.caf" });
         defer allocator.free(microphone);
+
         try core.mixRecording(cli.rc, .{ .system_path = system, .microphone_path = microphone }, output);
         std.debug.print("mixed: {s}\n", .{output});
         return;
     }
+
     if (cli.args.len < 3 or cli.args.len > 4) return error.Usage;
     const offset: i64 = if (cli.args.len == 4) std.fmt.parseInt(i64, cli.args[3], 10) catch return error.Usage else 0;
     try core.mixRecording(cli.rc, .{ .system_path = cli.args[1], .microphone_path = cli.args[0], .microphone_offset_ns = offset }, cli.args[2]);
@@ -289,12 +313,15 @@ fn transcribe(cli: *Cli) !void {
         const output = try takeOutputPath(cli, directory, "transcript.txt");
         const audio = try std.fs.path.join(allocator, &.{ directory, "audio", "mixed.m4a" });
         defer allocator.free(audio);
+
         if (!core.processing.isNonemptyFile(cli.io, audio)) fail("{s} has no mixed audio. Run hushpin mix first.\n", .{directory});
         if (!core.processing.isNonemptyFile(cli.io, model)) return error.ModelNotFound;
+
         try core.transcribeRecording(cli.rc, audio, model, output);
         std.debug.print("transcript: {s}\n", .{output});
         return;
     }
+
     if (cli.args.len != 3) return error.Usage;
     try core.transcribeRecording(cli.rc, cli.args[0], cli.args[1], cli.args[2]);
     std.debug.print("transcript: {s}\n", .{cli.args[2]});
@@ -312,11 +339,13 @@ fn writeRecordingLine(out: *std.Io.Writer, number: usize, files: core.RecordingF
     const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     const started = localTime(files.started_at_ns);
     const now = localTime(now_ns);
+
     var yesterday = now;
     yesterday.tm_mday -= 1;
     yesterday.tm_hour = 12; // ponytail: noon avoids DST edges when normalizing
     yesterday.tm_isdst = -1;
     _ = c.mktime(&yesterday);
+
     try out.print("{d}. ", .{number});
     if (started.tm_year == now.tm_year and started.tm_yday == now.tm_yday) {
         try out.writeAll("Today");
@@ -326,6 +355,7 @@ fn writeRecordingLine(out: *std.Io.Writer, number: usize, files: core.RecordingF
         try out.print("{s} {d}", .{ months[@intCast(started.tm_mon)], started.tm_mday });
         if (started.tm_year != now.tm_year) try out.print(", {d}", .{started.tm_year + 1900});
     }
+
     const hour12 = if (@mod(started.tm_hour, 12) == 0) 12 else @mod(started.tm_hour, 12);
     try out.print(", {d}:{d:0>2}{s} - ", .{ hour12, @as(u32, @intCast(started.tm_min)), if (started.tm_hour < 12) "am" else "pm" });
 
@@ -395,12 +425,16 @@ test "list line dates, files, and ages" {
     const now = localNs(2025, 9, 28, 12, 47);
     var files: core.RecordingFiles = .{ .directory = &directory, .started_at_ns = localNs(2025, 9, 28, 12, 17), .system_path = &path, .microphone_path = &path };
     try expectLine("1. Today, 12:17pm - system-audio + mic (30m ago)\n", files, now);
+
     files = .{ .directory = &directory, .started_at_ns = localNs(2025, 9, 27, 13, 0), .mixed_path = &path };
     try expectLine("1. Yesterday, 1:00pm - mixed-audio (23h ago)\n", files, now);
+
     files = .{ .directory = &directory, .started_at_ns = localNs(2025, 9, 18, 15, 0), .transcript_path = &path };
     try expectLine("1. Sep 18, 3:00pm - transcript (9d ago)\n", files, now);
+
     files = .{ .directory = &directory, .started_at_ns = localNs(2024, 12, 31, 0, 5) };
     try expectLine("1. Dec 31, 2024, 12:05am - empty (271d ago)\n", files, now);
+
     // Yesterday across a year boundary.
     try expectLine("1. Yesterday, 12:05am - empty (1d ago)\n", files, localNs(2025, 1, 1, 9, 0));
 

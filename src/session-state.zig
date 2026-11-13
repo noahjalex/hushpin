@@ -42,10 +42,12 @@ pub const SessionSnapshot = struct {
     session_id: []const u8,
     directory: []const u8,
     owner_pid: i32 = 0,
+
     capture: CaptureState = .starting,
     microphone: MicrophoneState = .unavailable,
     live: LiveState = .disabled,
     final: FinalState = .pending,
+
     live_chunk_ms: u64 = 0,
     live_model: ?[]const u8 = null,
     live_transcript_revision: u64 = 0,
@@ -53,6 +55,7 @@ pub const SessionSnapshot = struct {
     live_chunks_processed: u64 = 0,
     processed_audio_end_ms: u64 = 0,
     pending_audio_ms: u64 = 0,
+
     artifacts: Artifacts = .{},
     capture_error: ?StageError = null,
     live_error: ?StageError = null,
@@ -89,12 +92,14 @@ fn legacySnapshot(gpa: Allocator, io: Io, directory: []const u8) !std.json.Parse
     const marker = try sessionFile(gpa, directory, ".hushpin-owned");
     defer gpa.free(marker);
     if (!processing.pathExists(io, marker)) return error.SessionNotFound;
+
     var parsed: std.json.Parsed(SessionSnapshot) = .{ .arena = try gpa.create(std.heap.ArenaAllocator), .value = undefined };
     errdefer gpa.destroy(parsed.arena);
     parsed.arena.* = .init(gpa);
     errdefer parsed.arena.deinit();
     const arena = parsed.arena.allocator();
     parsed.value = .{ .session_id = try arena.dupe(u8, std.fs.path.basename(directory)), .directory = try arena.dupe(u8, directory), .capture = .stopped };
+
     try refreshArtifacts(arena, io, &parsed.value);
     if (parsed.value.artifacts.transcript != null) parsed.value.final = .complete;
     return parsed;
@@ -132,10 +137,12 @@ pub const SnapshotEdit = struct {
     /// Increments the revision and atomically replaces `session.json`. Notification happens through this file change.
     pub fn commit(edit: *SnapshotEdit) !void {
         edit.parsed.value.revision += 1;
+
         const bytes = try std.json.Stringify.valueAlloc(edit.gpa, edit.parsed.value, .{ .whitespace = .indent_2 });
         defer edit.gpa.free(bytes);
         const path = try sessionFile(edit.gpa, edit.parsed.value.directory, "session.json");
         defer edit.gpa.free(path);
+
         try processing.writeFileAtomically(edit.gpa, edit.io, path, bytes, true);
     }
 
@@ -150,10 +157,12 @@ pub const SnapshotEdit = struct {
 pub fn beginEdit(gpa: Allocator, io: Io, directory: []const u8) !SnapshotEdit {
     const lock_path = try sessionFile(gpa, directory, "session.lock");
     defer gpa.free(lock_path);
+
     var lock_file = try std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .permissions = .fromMode(0o600) });
     errdefer lock_file.close(io);
     try lock_file.lock(io, .exclusive);
     errdefer lock_file.unlock(io);
+
     return .{ .gpa = gpa, .io = io, .parsed = try readSnapshot(gpa, io, directory), .lock_file = lock_file };
 }
 
@@ -171,6 +180,7 @@ pub const OwnerLock = struct {
 pub fn acquireOwnerLock(gpa: Allocator, io: Io, directory: []const u8, wait: bool) !OwnerLock {
     const path = try sessionFile(gpa, directory, "owner.lock");
     defer gpa.free(path);
+
     var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = .fromMode(0o600) });
     errdefer file.close(io);
     if (wait) try file.lock(io, .exclusive) else if (!try file.tryLock(io, .exclusive)) return error.SessionBusy;
@@ -186,6 +196,7 @@ pub fn ownerAlive(gpa: Allocator, io: Io, directory: []const u8) !bool {
         else => return err,
     };
     defer file.close(io);
+
     if (!try file.tryLock(io, .shared)) return true;
     file.unlock(io);
     return false;
@@ -238,6 +249,7 @@ pub const ConsistentLiveTranscript = struct {
 pub fn readConsistentLiveTranscript(gpa: Allocator, io: Io, directory: []const u8) !ConsistentLiveTranscript {
     const path = try sessionFile(gpa, directory, "live-transcript.txt");
     defer gpa.free(path);
+
     var attempt: u32 = 0;
     while (attempt < 50) : (attempt += 1) {
         var snapshot = try readSnapshot(gpa, io, directory);
@@ -248,6 +260,7 @@ pub fn readConsistentLiveTranscript(gpa: Allocator, io: Io, directory: []const u
         };
         const revision = liveTranscriptRevision(transcript) orelse 0;
         if (revision == snapshot.value.live_transcript_revision) return .{ .snapshot = snapshot, .transcript = transcript };
+
         gpa.free(transcript);
         snapshot.deinit();
         io.sleep(.fromMilliseconds(20), .awake) catch {};
@@ -273,6 +286,7 @@ pub const Subscription = struct {
                 sub.last_revision = snapshot.value.revision;
                 return snapshot;
             }
+
             const in_progress = snapshot.value.inProgress();
             const final_done = snapshot.value.final == .complete or snapshot.value.final == .failed;
             snapshot.deinit();
@@ -287,6 +301,7 @@ pub const Subscription = struct {
                 if (in_progress) return error.OwnerLost;
                 return null;
             }
+
             sub.io.sleep(.fromMilliseconds(sub.poll_ms), .awake) catch {};
         }
     }
@@ -303,6 +318,7 @@ test "live transcript format round-trips its revision" {
         .{ .id = 1, .start_ms = 0, .end_ms = 5000, .text = "Does the recorder support audio export?" },
         .{ .id = 2, .start_ms = 65_000, .end_ms = 67_250, .text = "I'll send the draft tomorrow." },
     });
+
     try std.testing.expectEqualStrings(
         \\# session=recording-123 revision=2
         \\[1 00:00.000–00:05.000] Does the recorder support audio export?
