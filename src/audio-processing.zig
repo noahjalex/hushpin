@@ -11,6 +11,14 @@ pub const AudioTracks = struct {
     microphone_offset_ns: i64 = 0,
 };
 
+/// Bounds one processing command. The command is killed and reaped when either limit is hit.
+pub const CommandLimits = struct {
+    timeout_ms: ?u64 = null,
+    /// Owner-managed: the command also runs in its own process group, so a terminal Ctrl-C meant to stop
+    /// recording does not kill it mid-drain; Hushpin cancels it instead.
+    cancel: ?*const std.atomic.Value(bool) = null,
+};
+
 const mix_filter = "[0:a]aresample=48000:async=1000:first_pts=0,volume=0.85[system];[1:a]aresample=48000:async=1000:first_pts=0,volume=1.00[microphone];[system][microphone]amix=inputs=2:duration=longest:normalize=1[a]";
 const aac_output = [_][]const u8{ "-ar", "48000", "-c:a", "aac", "-b:a", "192k" };
 const whisper_input_output = [_][]const u8{ "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le" };
@@ -23,7 +31,7 @@ pub fn mixRecording(gpa: Allocator, io: Io, tracks: AudioTracks, output_path: []
     defer gpa.free(temporary_path);
     defer deleteIfPresent(io, temporary_path);
 
-    try runMix(gpa, io, tracks, &aac_output, temporary_path);
+    try runMix(gpa, io, tracks, &aac_output, temporary_path, .{});
     try requireNonemptyFile(io, temporary_path);
     try publishNewFile(io, temporary_path, output_path);
 }
@@ -45,20 +53,20 @@ pub fn transcribeRecording(gpa: Allocator, io: Io, audio_path: []const u8, model
     try argv.append(gpa, wav_path);
     try runCommand(gpa, io, argv.items);
 
-    const generated = try runWhisper(gpa, io, model_path, wav_path, transcript_path, true);
+    const generated = try runWhisper(gpa, io, model_path, wav_path, transcript_path, true, .{});
     defer gpa.free(generated);
     try requireNonemptyFile(io, generated);
     try publishNewFile(io, generated, transcript_path);
 }
 
 /// Mixes one live chunk pair straight to whisper input (no AAC step) and returns its text, possibly empty for silence.
-pub fn transcribeLiveChunk(gpa: Allocator, io: Io, tracks: AudioTracks, model_path: []const u8, scratch_path: []const u8) ![]u8 {
+pub fn transcribeLiveChunk(gpa: Allocator, io: Io, tracks: AudioTracks, model_path: []const u8, scratch_path: []const u8, limits: CommandLimits) ![]u8 {
     const wav_path = try temporaryPathWithExtension(gpa, io, scratch_path, "live-input", ".wav");
     defer gpa.free(wav_path);
     defer deleteIfPresent(io, wav_path);
-    try runMix(gpa, io, tracks, &whisper_input_output, wav_path);
+    try runMix(gpa, io, tracks, &whisper_input_output, wav_path, limits);
 
-    const generated = try runWhisper(gpa, io, model_path, wav_path, scratch_path, false);
+    const generated = try runWhisper(gpa, io, model_path, wav_path, scratch_path, false, limits);
     defer gpa.free(generated);
     defer deleteIfPresent(io, generated);
 
@@ -84,7 +92,7 @@ pub fn cleanWhisperText(gpa: Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-fn runMix(gpa: Allocator, io: Io, tracks: AudioTracks, output_args: []const []const u8, output_path: []const u8) !void {
+fn runMix(gpa: Allocator, io: Io, tracks: AudioTracks, output_args: []const []const u8, output_path: []const u8, limits: CommandLimits) !void {
     const offset_seconds = @as(f64, @floatFromInt(@abs(tracks.microphone_offset_ns))) / std.time.ns_per_s;
     const offset_arg = try std.fmt.allocPrint(gpa, "{d:.9}", .{offset_seconds});
     defer gpa.free(offset_arg);
@@ -99,11 +107,11 @@ fn runMix(gpa: Allocator, io: Io, tracks: AudioTracks, output_args: []const []co
     try argv.appendSlice(gpa, output_args);
     try argv.append(gpa, output_path);
 
-    try runCommand(gpa, io, argv.items);
+    gpa.free(try runCommandOutput(gpa, io, argv.items, limits));
 }
 
 /// Runs whisper-cli on 16 kHz WAV input; final transcripts retain session timestamps for time-window queries.
-fn runWhisper(gpa: Allocator, io: Io, model_path: []const u8, wav_path: []const u8, output_near: []const u8, timestamped: bool) ![]u8 {
+fn runWhisper(gpa: Allocator, io: Io, model_path: []const u8, wav_path: []const u8, output_near: []const u8, timestamped: bool, limits: CommandLimits) ![]u8 {
     const prefix = try temporarySiblingPath(gpa, io, output_near, "whisper-output");
     defer gpa.free(prefix);
     const generated = try std.fmt.allocPrint(gpa, "{s}.txt", .{prefix});
@@ -111,11 +119,11 @@ fn runWhisper(gpa: Allocator, io: Io, model_path: []const u8, wav_path: []const 
     errdefer deleteIfPresent(io, generated);
 
     if (timestamped) {
-        const output = try runCommandOutput(gpa, io, &.{ "whisper-cli", "-np", "-m", model_path, "-f", wav_path });
+        const output = try runCommandOutput(gpa, io, &.{ "whisper-cli", "-np", "-m", model_path, "-f", wav_path }, limits);
         defer gpa.free(output);
         try writeFileAtomically(gpa, io, generated, output, false);
     } else {
-        try runCommand(gpa, io, &.{ "whisper-cli", "-np", "-m", model_path, "-f", wav_path, "-otxt", "-of", prefix });
+        gpa.free(try runCommandOutput(gpa, io, &.{ "whisper-cli", "-np", "-m", model_path, "-f", wav_path, "-otxt", "-of", prefix }, limits));
     }
 
     return generated;
@@ -123,19 +131,43 @@ fn runWhisper(gpa: Allocator, io: Io, model_path: []const u8, wav_path: []const 
 
 /// Runs a processing command, discarding successful stdout.
 pub fn runCommand(gpa: Allocator, io: Io, argv: []const []const u8) !void {
-    gpa.free(try runCommandOutput(gpa, io, argv));
+    gpa.free(try runCommandOutput(gpa, io, argv, .{}));
 }
 
-fn runCommandOutput(gpa: Allocator, io: Io, argv: []const []const u8) ![]u8 {
-    const result = try std.process.run(gpa, io, .{ .argv = argv, .stdout_limit = .limited(64 * 1024 * 1024), .stderr_limit = .limited(1024 * 1024) });
-    errdefer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
+/// Like `std.process.run`, but checks `limits` every 200 ms. Leaving early kills and reaps the child.
+fn runCommandOutput(gpa: Allocator, io: Io, argv: []const []const u8, limits: CommandLimits) ![]u8 {
+    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe, .pgid = if (limits.cancel != null) 0 else null });
+    defer child.kill(io); // no-op after wait
 
-    if (result.term != .exited or result.term.exited != 0) {
-        std.debug.print("hushpin processing command {s} failed:\n{s}\n", .{ argv[0], result.stderr });
+    var streams: Io.File.MultiReader.Buffer(2) = undefined;
+    var output: Io.File.MultiReader = undefined;
+    output.init(gpa, io, streams.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer output.deinit();
+
+    const started = Io.Clock.awake.now(io);
+    while (true) {
+        if (limits.cancel) |cancel| if (cancel.load(.acquire)) return error.ProcessingCanceled;
+        if (limits.timeout_ms) |ms| if (started.durationTo(Io.Clock.awake.now(io)).nanoseconds > @as(i96, ms) * std.time.ns_per_ms) {
+            std.debug.print("hushpin processing command {s} did not finish within {d} ms; stopped it\n", .{ argv[0], ms });
+            return error.ProcessingTimedOut;
+        };
+        output.fill(64, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => continue,
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (output.reader(0).buffered().len > 64 * 1024 * 1024 or output.reader(1).buffered().len > 1024 * 1024) return error.StreamTooLong;
+    }
+    try output.checkAnyError();
+
+    const term = try child.wait(io);
+    const stderr = try output.toOwnedSlice(1);
+    defer gpa.free(stderr);
+    if (term != .exited or term.exited != 0) {
+        std.debug.print("hushpin processing command {s} failed:\n{s}\n", .{ argv[0], stderr });
         return error.ProcessingCommandFailed;
     }
-    return result.stdout;
+    return output.toOwnedSlice(0);
 }
 
 pub fn ensureDistinctOutput(io: Io, output: []const u8, inputs: []const []const u8) !void {
@@ -218,4 +250,18 @@ test "mix publishes new output and refuses to replace it" {
     try mixRecording(gpa, io, .{ .system_path = system, .microphone_path = microphone }, output);
     try std.testing.expect(isNonemptyFile(io, output));
     try std.testing.expectError(error.OutputAlreadyExists, mixRecording(gpa, io, .{ .system_path = system, .microphone_path = microphone }, output));
+}
+
+test "processing commands stop at their time limit or when canceled, and are reaped" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const started = Io.Clock.awake.now(io);
+    try std.testing.expectError(error.ProcessingTimedOut, runCommandOutput(gpa, io, &.{ "sleep", "30" }, .{ .timeout_ms = 300 }));
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.ProcessingCanceled, runCommandOutput(gpa, io, &.{ "sleep", "30" }, .{ .cancel = &cancel }));
+    try std.testing.expect(started.durationTo(Io.Clock.awake.now(io)).nanoseconds < 5 * std.time.ns_per_s);
+
+    const echoed = try runCommandOutput(gpa, io, &.{ "echo", "hi" }, .{ .timeout_ms = 5000 });
+    defer gpa.free(echoed);
+    try std.testing.expectEqualStrings("hi\n", echoed);
 }

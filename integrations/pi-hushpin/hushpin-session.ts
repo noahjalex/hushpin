@@ -25,6 +25,9 @@ export interface SessionSnapshot {
 	microphone: "available" | "unavailable";
 	live: LiveState;
 	final: FinalState;
+	/** Why capture ended; absent in older snapshots. A `system_sleep` recording does not continue after wake. */
+	stop_reason?: "requested" | "interrupted" | "terminated" | "capture_failed" | "system_sleep" | "duration_elapsed" | null;
+	microphone_device?: string | null;
 	live_chunk_ms: number;
 	live_transcript_revision: number;
 	last_segment_id: number;
@@ -32,6 +35,8 @@ export interface SessionSnapshot {
 	pending_audio_ms: number;
 	artifacts: Record<string, string | null>;
 	capture_error: StageError | null;
+	cleanup_error?: StageError | null;
+	microphone_error?: StageError | null;
 	live_error: StageError | null;
 	final_error: StageError | null;
 }

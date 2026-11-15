@@ -1,6 +1,7 @@
 const std = @import("std");
 const core = @import("hushpin_core");
 const c = @cImport({
+    @cInclude("poll.h");
     @cInclude("stdio.h");
     @cInclude("unistd.h");
     @cInclude("sys/stat.h");
@@ -119,17 +120,123 @@ fn writeJsonLine(io: std.Io, value: anytype) !void {
     try stdout.interface.flush();
 }
 
+/// Set by signal handlers (atomic stores only); the owning control loop acts on them.
 var interrupted = std.atomic.Value(bool).init(false);
+var terminated = std.atomic.Value(bool).init(false);
+/// Skips remaining live transcription: SIGTERM/SIGHUP, or Ctrl-C while already stopping.
+var defer_live = std.atomic.Value(bool).init(false);
+var stopping = std.atomic.Value(bool).init(false);
 
-fn onSignal(_: std.posix.SIG) callconv(.c) void {
-    interrupted.store(true, .release);
+fn onInterrupt(_: std.posix.SIG) callconv(.c) void {
+    if (interrupted.swap(true, .acq_rel) or stopping.load(.acquire)) defer_live.store(true, .release);
 }
 
-/// SIGINT/SIGTERM interrupt the blocking stdin read (no SA_RESTART) so the owner stops gracefully.
+fn onTerminate(_: std.posix.SIG) callconv(.c) void {
+    terminated.store(true, .release);
+    defer_live.store(true, .release);
+}
+
+/// SIGINT stops (a second one defers live transcription); SIGTERM and SIGHUP (shutdown, closed terminal) stop
+/// and put audio first. SIGHUP stays ignored under nohup.
 fn installStopSignals() void {
-    const action: std.posix.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
-    std.posix.sigaction(.INT, &action, null);
-    std.posix.sigaction(.TERM, &action, null);
+    const interrupt: std.posix.Sigaction = .{ .handler = .{ .handler = onInterrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    const terminate: std.posix.Sigaction = .{ .handler = .{ .handler = onTerminate }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.INT, &interrupt, null);
+    std.posix.sigaction(.TERM, &terminate, null);
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.HUP, &terminate, &previous);
+    if (previous.handler.handler == std.posix.SIG.IGN) std.posix.sigaction(.HUP, &previous, null);
+}
+
+/// What a submitted line asks for. Anything else is explained, never echoed.
+const LineCommand = enum { stop, retry, unknown };
+
+fn classifyLine(line: []const u8) LineCommand {
+    const text = std.mem.trim(u8, line, " \t\r\n");
+    if (text.len == 0) return .stop;
+    if (std.mem.eql(u8, text, "retry")) return .retry;
+    return .unknown;
+}
+
+/// Collects stdin bytes into lines without blocking for a newline. Overlong lines count as unknown input.
+const LineReader = struct {
+    buffer: [256]u8 = undefined,
+    len: usize = 0,
+    overflowed: bool = false,
+
+    /// Returns the command for the line this byte completes, if any.
+    fn push(reader: *LineReader, byte: u8) ?LineCommand {
+        if (byte == '\n') {
+            defer reader.* = .{};
+            return if (reader.overflowed) .unknown else classifyLine(reader.buffer[0..reader.len]);
+        }
+        if (reader.len == reader.buffer.len) reader.overflowed = true else {
+            reader.buffer[reader.len] = byte;
+            reader.len += 1;
+        }
+        return null;
+    }
+};
+
+/// Waits until Return on an empty line, a signal, capture failure, system sleep, or `deadline` ends the recording.
+/// Polls stdin with a short timeout, so nothing blocks on partial input. Closed stdin keeps recording.
+fn waitForStop(cli: *Cli, session: *core.Session, read_stdin: bool, deadline: ?std.Io.Clock.Timestamp) !core.StopReason {
+    var reader: LineReader = .{};
+    var stdin_open = read_stdin;
+    while (true) {
+        if (terminated.load(.acquire)) return .terminated;
+        if (interrupted.load(.acquire)) return .interrupted;
+        if (core.captureFailed(session)) return .capture_failed;
+        if (core.sleepRequested()) return .system_sleep;
+        if (deadline) |at| if (at.compare(.lte, std.Io.Clock.awake.now(cli.io).withClock(.awake))) return .duration_elapsed;
+
+        if (!stdin_open) {
+            cli.io.sleep(.fromMilliseconds(200), .awake) catch {};
+            continue;
+        }
+        var poll_fd: c.struct_pollfd = .{ .fd = c.STDIN_FILENO, .events = c.POLLIN, .revents = 0 };
+        if (c.poll(&poll_fd, 1, 200) <= 0) continue; // timeout or EINTR from a signal
+        var bytes: [256]u8 = undefined;
+        const count = c.read(c.STDIN_FILENO, &bytes, bytes.len);
+        if (count < 0) {
+            if (std.posix.errno(count) == .INTR or std.posix.errno(count) == .AGAIN) continue;
+            stdin_open = false;
+            continue;
+        }
+        if (count == 0) {
+            std.debug.print("Input closed; still recording. Stop with Ctrl-C or: kill {d}\n", .{std.c.getpid()});
+            stdin_open = false;
+            continue;
+        }
+        for (bytes[0..@intCast(count)]) |byte| switch (reader.push(byte) orelse continue) {
+            .stop => return .requested,
+            .retry => {
+                const live = try core.retryLiveTranscription(session);
+                std.debug.print("live: {s}{s}\n", .{ @tagName(live), if (live == .failed) "; retrying" else "" });
+            },
+            .unknown => std.debug.print("Still recording; that input was ignored. To stop, press Return on an empty line (Ctrl-U clears typed text) or press Ctrl-C.{s}\n", .{if (session.live != null) " Type retry and Return to retry failed live transcription." else ""}),
+        };
+    }
+}
+
+/// Stops through the shared cleanup path and reports the outcome. Exits nonzero when capture failed.
+fn stopAndReport(session: *core.Session, reason: core.StopReason) !void {
+    switch (reason) {
+        .capture_failed => std.debug.print("Capture failed; closing the retained audio files...\n", .{}),
+        .system_sleep => std.debug.print("The Mac is going to sleep; ending the recording and closing the audio files...\n", .{}),
+        .terminated => std.debug.print("Termination requested; closing the audio files...\n", .{}),
+        else => std.debug.print("Stopping capture and closing the audio files...{s}\n", .{if (session.live != null) " Press Ctrl-C to skip remaining live transcription." else ""}),
+    }
+
+    stopping.store(true, .release);
+    const result = try core.stopSession(session, .{ .reason = reason, .defer_live = &defer_live });
+    std.debug.print("capture: {s} ({s})\n", .{ @tagName(result.capture), @tagName(result.reason) });
+    if (result.capture_error) |message| std.debug.print("capture error: {s}\n", .{message});
+    if (result.cleanup_error) |message| if (result.capture_error == null or !std.mem.eql(u8, message, result.capture_error.?)) std.debug.print("cleanup error: {s}\n", .{message});
+    if (result.reason == .system_sleep) std.debug.print("The recording ended at sleep and does not continue after wake.\n", .{});
+    if (result.live != .disabled) std.debug.print("live: {s}{s}\n", .{ @tagName(result.live), if (result.live_chunks_pending > 0) " (unfinished chunks kept on disk)" else "" });
+    std.debug.print("system: {s}\nmicrophone: {s}\nlog: {s}/recording.log\nNext: hushpin finish {s}\n", .{ result.tracks.system_path, result.tracks.microphone_path, session.directory, session.sessionId() });
+    if (result.capture == .failed) std.process.exit(1);
 }
 
 fn startOwnedSession(cli: *Cli, options: core.SessionOptions) !*core.Session {
@@ -159,31 +266,8 @@ fn record(cli: *Cli) !void {
     defer core.deinitSession(session);
     installStopSignals();
     try writeJsonLine(cli.io, session.descriptor());
-    std.debug.print("Recording to {s}.\nPress Return or Ctrl-C to stop.{s}\nAttach elsewhere with: hushpin watch {s} --json\n", .{ session.directory, if (live) " Type retry and Return to retry failed live transcription." else "", session.sessionId() });
-
-    var line: [256]u8 = undefined;
-    while (!interrupted.load(.acquire)) {
-        if (c.fgets(&line, line.len, c.stdin()) == null) {
-            // stdin closed (e.g. a background owner): keep recording until a stop signal.
-            if (c.feof(c.stdin()) != 0) while (!interrupted.load(.acquire)) {
-                _ = c.pause();
-            };
-            c.clearerr(c.stdin());
-            continue;
-        }
-
-        const text = std.mem.trim(u8, std.mem.sliceTo(&line, 0), " \t\r\n");
-        if (text.len == 0) break;
-        if (std.mem.eql(u8, text, "retry")) {
-            const state = try core.retryLiveTranscription(session);
-            std.debug.print("live: {s}{s}\n", .{ @tagName(state), if (state == .failed) "; retrying" else "" });
-        }
-    }
-
-    std.debug.print("Stopping{s}...\n", .{if (live) " and draining live transcription" else ""});
-    const result = try core.stopSession(session);
-    std.debug.print("capture: {s}\nlive: {s}\nsystem: {s}\nmicrophone: {s}\nNext: hushpin finish {s}\n", .{ @tagName(result.capture), @tagName(result.live), result.tracks.system_path, result.tracks.microphone_path, session.sessionId() });
-    if (result.capture == .failed) std.process.exit(1);
+    std.debug.print("Recording to {s}.\nPress Return on an empty line or Ctrl-C to stop.{s}\nAttach elsewhere with: hushpin watch {s} --json\n", .{ session.directory, if (live) " Type retry and Return to retry failed live transcription." else "", session.sessionId() });
+    try stopAndReport(session, try waitForStop(cli, session, true, null));
 }
 
 fn capture(cli: *Cli) !void {
@@ -192,12 +276,11 @@ fn capture(cli: *Cli) !void {
 
     const session = try startOwnedSession(cli, .{});
     defer core.deinitSession(session);
+    installStopSignals();
 
     std.debug.print("recording {s} for {d}s\n", .{ session.directory, seconds });
-    _ = c.sleep(@intCast(seconds));
-
-    const result = try core.stopSession(session);
-    std.debug.print("capture: {s}\nsystem: {s}\nmicrophone: {s}\n", .{ @tagName(result.capture), result.tracks.system_path, result.tracks.microphone_path });
+    const deadline = std.Io.Clock.Timestamp.fromNow(cli.io, .{ .raw = .fromSeconds(@intCast(seconds)), .clock = .awake });
+    try stopAndReport(session, try waitForStop(cli, session, false, deadline));
 }
 
 fn list(cli: *Cli) !void {
@@ -325,6 +408,19 @@ fn transcribe(cli: *Cli) !void {
     if (cli.args.len != 3) return error.Usage;
     try core.transcribeRecording(cli.rc, cli.args[0], cli.args[1], cli.args[2]);
     std.debug.print("transcript: {s}\n", .{cli.args[2]});
+}
+
+test "submitted lines stop, retry, or are explained, including partial and overlong input" {
+    var reader: LineReader = .{};
+    for ("  \t\r") |byte| try std.testing.expect(reader.push(byte) == null);
+    try std.testing.expectEqual(LineCommand.stop, reader.push('\n').?);
+    for (" retry ") |byte| _ = reader.push(byte);
+    try std.testing.expectEqual(LineCommand.retry, reader.push('\n').?);
+    for (":w\x1b[A\x7f") |byte| try std.testing.expect(reader.push(byte) == null); // partial: no newline yet
+    try std.testing.expectEqual(LineCommand.unknown, reader.push('\n').?);
+    try std.testing.expectEqual(LineCommand.stop, reader.push('\n').?); // the next empty line stops
+    for (0..1000) |_| _ = reader.push(' ');
+    try std.testing.expectEqual(LineCommand.unknown, reader.push('\n').?); // overlong never stops by truncation
 }
 
 fn localTime(ns: i96) c.struct_tm {

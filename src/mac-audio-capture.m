@@ -4,6 +4,8 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreAudio/CoreAudio.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <IOKit/IOMessage.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -35,6 +37,16 @@ static void live_wav_header(uint8_t header[kWavHeaderBytes], uint32_t data_bytes
 }
 
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static void copy_string(char *buffer, size_t length, NSString *value) {
+    if (buffer != NULL && length > 0) snprintf(buffer, length, "%s", value.UTF8String ?: "");
+}
+
+// Shutdown deadlines. ScreenCaptureKit and the writer queue normally finish in well under a second.
+static const int64_t kStreamStopTimeoutNs = 15 * NSEC_PER_SEC;
+static const int64_t kWriterQueueTimeoutNs = 15 * NSEC_PER_SEC;
+static const int64_t kWriterFinishTimeoutNs = 30 * NSEC_PER_SEC;
+static const double kArchiveSampleRate = 48000;
 
 // Converts any capture buffer to mono float at one sample rate, rebuilding the converter after device format changes.
 @interface HushpinConverter : NSObject
@@ -102,6 +114,8 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
     atomic_llong _liveChunksReady;
     atomic_int _liveFailed;
     atomic_ullong _lastMicrophoneSampleNs;
+    atomic_int _closing;     // stop began finalizing; callbacks drop later samples
+    atomic_int _streamEnded; // ScreenCaptureKit reported that the stream stopped
 }
 @property(nonatomic) SCStream *stream;
 @property(nonatomic) SCStreamConfiguration *configuration;
@@ -110,11 +124,21 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 @property(nonatomic) AVAssetWriterInput *systemInput;
 @property(nonatomic) AVAssetWriterInput *microphoneInput;
 @property(nonatomic) dispatch_queue_t writerQueue;
-@property(nonatomic) CMSampleBufferRef pendingSystem;
+// System samples held until the writers start; the microphone may never deliver.
+@property(nonatomic) NSMutableArray *pendingSystem;
 @property(nonatomic) CMSampleBufferRef pendingMicrophone;
+// Archive microphone position (origin plus frames written). CAF cannot hold gaps, so missing audio is written as silence.
+@property(nonatomic) CMTime microphoneEnd;
+@property(nonatomic) BOOL finalized;
+@property(nonatomic) BOOL stopped;
+@property(nonatomic, copy) NSString *stopError;
 @property(nonatomic) NSFileHandle *logFile;
 @property(nonatomic) atomic_int state;
-@property(nonatomic) NSString *failure;
+// First capture failure; later errors never replace it. Guarded by @synchronized(self).
+@property(nonatomic, copy) NSString *failure;
+// User-visible microphone status. Guarded by @synchronized(self).
+@property(nonatomic, copy) NSString *microphoneDevice;
+@property(nonatomic, copy) NSString *microphoneProblem;
 @property(nonatomic) BOOL writersStarted;
 @property(nonatomic) HushpinConverter *microphoneConverter;
 @property(nonatomic) BOOL microphoneConversionFailing;
@@ -124,6 +148,8 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 @property(nonatomic) int64_t liveEndFrame;
 @property(nonatomic) HushpinLiveTrack *liveSystem;
 @property(nonatomic) HushpinLiveTrack *liveMicrophone;
+- (void)appendSample:(CMSampleBufferRef)sample type:(SCStreamOutputType)type;
+- (void)markFailure:(NSString *)message;
 @end
 
 @implementation HushpinCaptureSession
@@ -144,6 +170,9 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
     atomic_init(&_liveChunksReady, 0);
     atomic_init(&_liveFailed, 0);
     atomic_init(&_lastMicrophoneSampleNs, 0);
+    atomic_init(&_closing, 0);
+    atomic_init(&_streamEnded, 0);
+    _pendingSystem = [NSMutableArray array];
     _writerQueue = dispatch_queue_create("com.hushpin.capture.writer", DISPATCH_QUEUE_SERIAL);
     atomic_init(&_state, HUSHPIN_CAPTURE_RECORDING);
 
@@ -183,35 +212,109 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
     }
 }
 
-- (void)markFailure:(NSError *)error {
+// Keeps the first failure. The message is stored before the state so a reader that sees FAILED can read it.
+- (void)markFailure:(NSString *)message {
+    @synchronized (self) {
+        if (_failure != nil) return;
+        _failure = message ?: @"capture failed";
+    }
     atomic_store(&_state, HUSHPIN_CAPTURE_FAILED);
-    self.failure = error.localizedDescription ?: @"ScreenCaptureKit failed";
-    [self log:[NSString stringWithFormat:@"capture failure: %@", self.failure]];
+    [self log:[NSString stringWithFormat:@"capture failure: %@", message]];
 }
 
-- (void)startWritersIfReady {
-    if (_writersStarted || _pendingSystem == NULL || _pendingMicrophone == NULL) return;
-    CMTime systemTime = CMSampleBufferGetPresentationTimeStamp(_pendingSystem);
-    CMTime microphoneTime = CMSampleBufferGetPresentationTimeStamp(_pendingMicrophone);
-    CMTime origin = CMTimeCompare(systemTime, microphoneTime) <= 0 ? systemTime : microphoneTime;
+- (void)setMicrophoneDevice:(NSString *)device problem:(NSString *)problem {
+    @synchronized (self) {
+        if (device != nil) _microphoneDevice = device;
+        _microphoneProblem = problem;
+    }
+    [self log:problem ?: [NSString stringWithFormat:@"microphone switched to %@", device]];
+}
 
+// Starts both archive writers once system and microphone audio arrived, after one second of system audio alone
+// (a missing microphone must not block system audio), or when forced at stop.
+- (void)startWritersIfReady:(BOOL)force {
+    if (_writersStarted) return;
+    CMTime system = _pendingSystem.count ? CMSampleBufferGetPresentationTimeStamp((__bridge CMSampleBufferRef)_pendingSystem.firstObject) : kCMTimeInvalid;
+    CMTime microphone = _pendingMicrophone ? CMSampleBufferGetPresentationTimeStamp(_pendingMicrophone) : kCMTimeInvalid;
+    if (!CMTIME_IS_VALID(system) && !CMTIME_IS_VALID(microphone)) return;
+    if (!force) {
+        if (!CMTIME_IS_VALID(system)) return;
+        if (!CMTIME_IS_VALID(microphone)) {
+            CMTime last = CMSampleBufferGetPresentationTimeStamp((__bridge CMSampleBufferRef)_pendingSystem.lastObject);
+            if (CMTimeGetSeconds(CMTimeSubtract(last, system)) < 1) return;
+            [self log:@"no microphone audio yet; recording system audio and writing microphone silence until it arrives"];
+        }
+    }
+
+    CMTime origin = !CMTIME_IS_VALID(microphone) || (CMTIME_IS_VALID(system) && CMTimeCompare(system, microphone) <= 0) ? system : microphone;
     [_systemWriter startSessionAtSourceTime:origin];
     [_microphoneWriter startSessionAtSourceTime:origin];
     _origin = origin;
+    _microphoneEnd = origin;
     _writersStarted = YES;
 
-    [self append:_pendingSystem input:_systemInput writer:_systemWriter];
-    [self append:_pendingMicrophone input:_microphoneInput writer:_microphoneWriter];
-    [self appendLive:_pendingSystem track:_liveSystem];
-    [self appendLive:_pendingMicrophone track:_liveMicrophone];
-
-    CFRelease(_pendingSystem); _pendingSystem = NULL;
-    CFRelease(_pendingMicrophone); _pendingMicrophone = NULL;
+    if (_pendingMicrophone) {
+        [self appendMicrophone:_pendingMicrophone];
+        [self appendLive:_pendingMicrophone track:_liveMicrophone];
+        CFRelease(_pendingMicrophone); _pendingMicrophone = NULL;
+    }
+    for (id sample in _pendingSystem) [self appendSystem:(__bridge CMSampleBufferRef)sample];
+    [_pendingSystem removeAllObjects];
 }
 
-- (void)append:(CMSampleBufferRef)sample input:(AVAssetWriterInput *)input writer:(AVAssetWriter *)writer {
-    if (writer.status != AVAssetWriterStatusWriting) { [self markFailure:writer.error]; return; }
-    if (input.readyForMoreMediaData && ![input appendSampleBuffer:sample]) [self markFailure:writer.error];
+// Returns YES when the sample was written. A writer that is not ready drops the sample (real-time input).
+- (BOOL)append:(CMSampleBufferRef)sample input:(AVAssetWriterInput *)input writer:(AVAssetWriter *)writer {
+    NSString *track = writer == _systemWriter ? @"system" : @"microphone";
+    if (writer.status != AVAssetWriterStatusWriting) {
+        [self markFailure:[NSString stringWithFormat:@"%@ audio writer failed: %@", track, writer.error.localizedDescription ?: @"unknown error"]];
+        return NO;
+    }
+    if (!input.readyForMoreMediaData) return NO;
+    if ([input appendSampleBuffer:sample]) return YES;
+    [self markFailure:[NSString stringWithFormat:@"%@ audio writer failed: %@", track, writer.error.localizedDescription ?: @"append failed"]];
+    return NO;
+}
+
+- (void)appendSystem:(CMSampleBufferRef)sample {
+    [self append:sample input:_systemInput writer:_systemWriter];
+    [self appendLive:sample track:_liveSystem];
+    // While the microphone is missing, keep its track on the system timeline, one second behind to allow for late samples.
+    [self padMicrophoneUntil:CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(sample), CMTimeMake(1, 1))];
+}
+
+// Appends a normalized (48 kHz mono float) microphone sample at its timeline position.
+- (void)appendMicrophone:(CMSampleBufferRef)sample {
+    CMTime start = CMSampleBufferGetPresentationTimeStamp(sample);
+    CMTime duration = CMTimeMake(CMSampleBufferGetNumSamples(sample), (int32_t)kArchiveSampleRate);
+    if (CMTimeGetSeconds(CMTimeSubtract(CMTimeAdd(start, duration), _microphoneEnd)) < -0.02) return; // already covered by silence
+    [self padMicrophoneUntil:start];
+    if ([self append:sample input:_microphoneInput writer:_microphoneWriter]) _microphoneEnd = CMTimeAdd(_microphoneEnd, duration);
+}
+
+- (void)padMicrophoneUntil:(CMTime)time {
+    if (!_writersStarted) return;
+    double gap;
+    while ((gap = CMTimeGetSeconds(CMTimeSubtract(time, _microphoneEnd))) > 0.02) {
+        AVAudioFrameCount frames = (AVAudioFrameCount)llround(MIN(gap, 0.5) * kArchiveSampleRate);
+        AVAudioPCMBuffer *silence = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_microphoneConverter.outputFormat frameCapacity:frames];
+        if (silence == nil) return;
+        silence.frameLength = frames;
+        memset(silence.floatChannelData[0], 0, frames * sizeof(float));
+        CMSampleBufferRef sample = [self copySampleFromBuffer:silence at:_microphoneEnd];
+        if (sample == NULL) return;
+        BOOL appended = [self append:sample input:_microphoneInput writer:_microphoneWriter];
+        CFRelease(sample);
+        if (!appended) return; // writer busy: continue with the next sample
+        _microphoneEnd = CMTimeAdd(_microphoneEnd, CMTimeMake(frames, (int32_t)kArchiveSampleRate));
+    }
+}
+
+// Returns a +1 sample buffer in the normalized microphone format, or NULL.
+- (CMSampleBufferRef)copySampleFromBuffer:(AVAudioPCMBuffer *)buffer at:(CMTime)time {
+    CMSampleBufferRef sample = NULL;
+    if (CMAudioSampleBufferCreateWithPacketDescriptions(kCFAllocatorDefault, NULL, false, NULL, NULL, buffer.format.formatDescription, buffer.frameLength, time, NULL, &sample) != noErr) return NULL;
+    if (CMSampleBufferSetDataBufferFromAudioBufferList(sample, kCFAllocatorDefault, kCFAllocatorDefault, 0, buffer.audioBufferList) != noErr) { CFRelease(sample); return NULL; }
+    return sample;
 }
 
 // Microphones differ in sample rate and channels (AirPods 24 kHz, built-in 48 kHz). The writer locks onto the first
@@ -227,10 +330,8 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
     if (output == nil) return [self microphoneConversionFailed:step];
     if (output.frameLength == 0) return NULL;
 
-    AVAudioFormat *format = _microphoneConverter.outputFormat;
-    CMSampleBufferRef normalized = NULL;
-    if (CMAudioSampleBufferCreateWithPacketDescriptions(kCFAllocatorDefault, NULL, false, NULL, NULL, format.formatDescription, output.frameLength, CMSampleBufferGetPresentationTimeStamp(sample), NULL, &normalized) != noErr) return [self microphoneConversionFailed:@"create"];
-    if (CMSampleBufferSetDataBufferFromAudioBufferList(normalized, kCFAllocatorDefault, kCFAllocatorDefault, 0, output.audioBufferList) != noErr) { CFRelease(normalized); return [self microphoneConversionFailed:@"attach"]; }
+    CMSampleBufferRef normalized = [self copySampleFromBuffer:output at:CMSampleBufferGetPresentationTimeStamp(sample)];
+    if (normalized == NULL) return [self microphoneConversionFailed:@"create"];
 
     _microphoneConversionFailing = NO;
     return normalized;
@@ -323,27 +424,27 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
     return NULL;
 }
 
+// Runs on the writer queue. Samples queued before a stream failure are still retained.
 - (void)appendSample:(CMSampleBufferRef)sample type:(SCStreamOutputType)type {
-    if (atomic_load(&_state) == HUSHPIN_CAPTURE_FAILED) return;
+    if (_finalized) return;
 
     if (type == SCStreamOutputTypeAudio) {
-        if (!_writersStarted) { if (_pendingSystem == NULL) _pendingSystem = (CMSampleBufferRef)CFRetain(sample); [self startWritersIfReady]; }
-        else { [self append:sample input:_systemInput writer:_systemWriter]; [self appendLive:sample track:_liveSystem]; }
+        if (_writersStarted) [self appendSystem:sample];
+        else { [_pendingSystem addObject:(__bridge id)sample]; [self startWritersIfReady:NO]; }
     } else if (type == SCStreamOutputTypeMicrophone) {
-        atomic_store(&_state, HUSHPIN_CAPTURE_RECORDING);
         atomic_store(&_lastMicrophoneSampleNs, now_ns());
         if (_writersStarted) [self appendLive:sample track:_liveMicrophone];
 
         CMSampleBufferRef normalized = [self copyNormalizedMicrophoneSample:sample];
         if (normalized == NULL) return;
-        if (!_writersStarted) { if (_pendingMicrophone == NULL) _pendingMicrophone = (CMSampleBufferRef)CFRetain(normalized); [self startWritersIfReady]; }
-        else [self append:normalized input:_microphoneInput writer:_microphoneWriter];
+        if (_writersStarted) [self appendMicrophone:normalized];
+        else if (_pendingMicrophone == NULL) { _pendingMicrophone = (CMSampleBufferRef)CFRetain(normalized); [self startWritersIfReady:NO]; }
         CFRelease(normalized);
     }
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
-    if (!CMSampleBufferDataIsReady(sampleBuffer)) return;
+    if (!CMSampleBufferDataIsReady(sampleBuffer) || atomic_load(&_closing)) return;
     CFRetain(sampleBuffer);
     dispatch_async(_writerQueue, ^{
         [self appendSample:sampleBuffer type:type];
@@ -351,7 +452,12 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
     });
 }
 
-- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error { [self markFailure:error]; }
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    atomic_store(&_streamEnded, 1);
+    NSString *message = error.localizedDescription ?: @"ScreenCaptureKit stopped capture";
+    if (atomic_load(&_closing)) [self log:[NSString stringWithFormat:@"stream stopped during shutdown: %@", message]];
+    else [self markFailure:message];
+}
 
 static NSString *default_input_property(AudioObjectPropertySelector selector) {
     AudioDeviceID device = kAudioObjectUnknown;
@@ -370,12 +476,12 @@ static NSString *default_input_property(AudioObjectPropertySelector selector) {
 - (void)defaultInputDidChange {
     NSString *uid = default_input_property(kAudioDevicePropertyDeviceUID);
     NSString *name = default_input_property(kAudioObjectPropertyName) ?: @"unknown";
-    if (uid == nil || _stream == nil) { [self log:@"default microphone changed; new device unavailable"]; return; }
+    if (uid == nil || _stream == nil) { [self setMicrophoneDevice:nil problem:@"default microphone changed, but the new device is unavailable"]; return; }
 
     _configuration.microphoneCaptureDeviceID = uid;
     [_stream updateConfiguration:_configuration completionHandler:^(NSError *error) {
-        if (error) [self log:[NSString stringWithFormat:@"cannot switch microphone to %@: %@", name, error.localizedDescription]];
-        else [self log:[NSString stringWithFormat:@"microphone switched to %@", name]];
+        if (error) [self setMicrophoneDevice:nil problem:[NSString stringWithFormat:@"cannot switch microphone to %@: %@", name, error.localizedDescription]];
+        else [self setMicrophoneDevice:name problem:nil];
     }];
 }
 
@@ -420,37 +526,86 @@ static NSString *default_input_property(AudioObjectPropertySelector selector) {
 
     AudioObjectPropertyAddress address = { kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     AudioObjectAddPropertyListener(kAudioObjectSystemObject, &address, HushpinDefaultInputListener, (__bridge void *)self);
-    [self log:[NSString stringWithFormat:@"capture started (system audio and microphone %@)", default_input_property(kAudioObjectPropertyName) ?: @"system default"]];
+    NSString *device = default_input_property(kAudioObjectPropertyName) ?: @"system default";
+    @synchronized (self) { _microphoneDevice = device; }
+    [self log:[NSString stringWithFormat:@"capture started (system audio and microphone %@)", device]];
     return YES;
 }
 
+// Idempotent. Stops the stream unless it already ended, then always tries to close the files. Returns NO with
+// cleanup problems only; the first capture failure stays in `failure`. Native objects stay retained by queued
+// blocks, so a timeout never frees memory still in use.
 - (BOOL)stop:(NSString **)error {
+    if (_stopped) { *error = _stopError; return _stopError == nil; }
+    _stopped = YES;
+
     AudioObjectPropertyAddress address = { kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &address, HushpinDefaultInputListener, (__bridge void *)self);
 
-    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
-    [_stream stopCaptureWithCompletionHandler:^(NSError *valueError) { if (valueError) self.failure = valueError.localizedDescription; dispatch_semaphore_signal(stopped); }];
-    if (dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) { *error = @"ScreenCaptureKit did not stop capture"; return NO; }
-
-    dispatch_sync(_writerQueue, ^{ [self finishLive]; });
-    if (!_writersStarted) {
-        atomic_store(&_state, HUSHPIN_CAPTURE_MICROPHONE_UNAVAILABLE);
-        [self log:@"microphone audio was unavailable before stop"];
+    NSMutableArray<NSString *> *problems = [NSMutableArray array];
+    if (atomic_load(&_streamEnded) || _stream == nil) {
+        [self log:@"stream already ended; skipping stop"];
+    } else {
+        dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+        __block NSError *stopError = nil;
+        [_stream stopCaptureWithCompletionHandler:^(NSError *valueError) { stopError = valueError; dispatch_semaphore_signal(stopped); }];
+        if (dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, kStreamStopTimeoutNs)) != 0) [problems addObject:@"ScreenCaptureKit did not confirm stop within 15 s"];
+        else if (stopError != nil && atomic_load(&_streamEnded)) [self log:[NSString stringWithFormat:@"stop after stream ended: %@", stopError.localizedDescription]];
+        else if (stopError != nil) [problems addObject:[NSString stringWithFormat:@"ScreenCaptureKit stop failed: %@", stopError.localizedDescription]];
     }
+    atomic_store(&_closing, 1);
 
-    [_systemInput markAsFinished]; [_microphoneInput markAsFinished];
+    // Finalize on the writer queue, after already-queued samples and never concurrently with them.
+    dispatch_semaphore_t queueDrained = dispatch_semaphore_create(0);
     dispatch_group_t writersFinished = dispatch_group_create();
-    dispatch_group_enter(writersFinished); [_systemWriter finishWritingWithCompletionHandler:^{ dispatch_group_leave(writersFinished); }];
-    dispatch_group_enter(writersFinished); [_microphoneWriter finishWritingWithCompletionHandler:^{ dispatch_group_leave(writersFinished); }];
-    dispatch_group_wait(writersFinished, DISPATCH_TIME_FOREVER);
-    if (_systemWriter.status == AVAssetWriterStatusFailed || _microphoneWriter.status == AVAssetWriterStatusFailed || self.failure != nil) {
-        *error = self.failure ?: _systemWriter.error.localizedDescription ?: _microphoneWriter.error.localizedDescription ?: @"audio writer failed";
-        return NO;
+    __block BOOL anyAudio = NO;
+    dispatch_async(_writerQueue, ^{
+        [self startWritersIfReady:YES];
+        [self finishLive];
+        self.finalized = YES;
+        anyAudio = self.writersStarted;
+        for (AVAssetWriter *writer in @[self.systemWriter, self.microphoneWriter]) {
+            if (writer.status != AVAssetWriterStatusWriting) continue;
+            if (!anyAudio) { [writer cancelWriting]; continue; }
+            [writer.inputs.firstObject markAsFinished];
+            dispatch_group_enter(writersFinished);
+            [writer finishWritingWithCompletionHandler:^{ (void)self; dispatch_group_leave(writersFinished); }];
+        }
+        dispatch_semaphore_signal(queueDrained);
+    });
+
+    if (dispatch_semaphore_wait(queueDrained, dispatch_time(DISPATCH_TIME_NOW, kWriterQueueTimeoutNs)) != 0) {
+        atomic_store(&_liveFailed, 1); // the last live chunk was not published
+        [problems addObject:@"audio writer queue did not drain within 15 s; audio files were not closed"];
+    } else if (dispatch_group_wait(writersFinished, dispatch_time(DISPATCH_TIME_NOW, kWriterFinishTimeoutNs)) != 0) {
+        [problems addObject:@"audio files did not finish closing within 30 s"];
+    } else if (!anyAudio) {
+        [problems addObject:@"no audio arrived before stop"];
+    } else {
+        for (AVAssetWriter *writer in @[_systemWriter, _microphoneWriter]) if (writer.status == AVAssetWriterStatusFailed) {
+            [problems addObject:[NSString stringWithFormat:@"%@ audio file did not close: %@", writer == _systemWriter ? @"system" : @"microphone", writer.error.localizedDescription ?: @"unknown error"]];
+        }
     }
 
-    atomic_store(&_state, HUSHPIN_CAPTURE_STOPPED);
-    [self log:@"capture stopped and CAF writers closed"];
-    return YES;
+    if (problems.count > 0) {
+        _stopError = [problems componentsJoinedByString:@"; "];
+        [self log:[NSString stringWithFormat:@"cleanup problem: %@", _stopError]];
+    } else {
+        [self log:@"capture stopped and CAF writers closed"];
+    }
+    if (atomic_load(&_state) != HUSHPIN_CAPTURE_FAILED) atomic_store(&_state, HUSHPIN_CAPTURE_STOPPED);
+    *error = _stopError;
+    return _stopError == nil;
+}
+
+- (NSString *)copyFailure { @synchronized (self) { return _failure; } }
+
+- (int)copyMicrophoneDevice:(char *)device length:(size_t)deviceLength problem:(char *)problem length:(size_t)problemLength {
+    @synchronized (self) {
+        copy_string(device, deviceLength, _microphoneDevice);
+        copy_string(problem, problemLength, _microphoneProblem);
+        return _microphoneProblem != nil;
+    }
 }
 
 - (int)captureState { return atomic_load(&_state); }
@@ -461,7 +616,7 @@ static NSString *default_input_property(AudioObjectPropertySelector selector) {
 
 - (int)liveFailed { return atomic_load(&_liveFailed); }
 
-- (void)dealloc { if (_pendingSystem) CFRelease(_pendingSystem); if (_pendingMicrophone) CFRelease(_pendingMicrophone); [_logFile closeFile]; }
+- (void)dealloc { if (_pendingMicrophone) CFRelease(_pendingMicrophone); [_logFile closeFile]; }
 @end
 
 static OSStatus HushpinDefaultInputListener(AudioObjectID object, UInt32 count, const AudioObjectPropertyAddress addresses[], void *context) {
@@ -478,10 +633,51 @@ HushpinCapture *hushpin_capture_start(const char *system_path, const char *micro
         HushpinCaptureSession *session = [[HushpinCaptureSession alloc] initWithSystemPath:[NSString stringWithUTF8String:system_path] microphonePath:[NSString stringWithUTF8String:microphone_path] logPath:[NSString stringWithUTF8String:log_path] liveDirectory:liveDirectory liveChunkSeconds:live_chunk_seconds error:&error];
         if (session == nil || ![session start:&error]) { set_error(error_buffer, error_buffer_len, error ?: @"cannot start audio capture"); return NULL; }
 
+        hushpin_power_watch_start();
         HushpinCapture *capture = calloc(1, sizeof(*capture));
         capture->session = CFBridgingRetain(session);
         return capture;
     }
+}
+
+// Test support: a capture session without ScreenCaptureKit, fed synthetic audio.
+HushpinCapture *hushpin_capture_test_start(const char *system_path, const char *microphone_path, const char *log_path, const char *live_chunk_dir, double live_chunk_seconds, char *error_buffer, size_t error_buffer_len) {
+    @autoreleasepool {
+        NSString *error = nil;
+        HushpinCaptureSession *session = [[HushpinCaptureSession alloc] initWithSystemPath:@(system_path) microphonePath:@(microphone_path) logPath:@(log_path) liveDirectory:live_chunk_dir ? @(live_chunk_dir) : nil liveChunkSeconds:live_chunk_seconds error:&error];
+        if (session == nil) { set_error(error_buffer, error_buffer_len, error); return NULL; }
+        HushpinCapture *capture = calloc(1, sizeof(*capture));
+        capture->session = (void *)CFBridgingRetain(session);
+        return capture;
+    }
+}
+
+// Appends `seconds` of a quiet tone in 100 ms buffers: system as 48 kHz stereo, microphone as 24 kHz mono.
+void hushpin_capture_test_feed(HushpinCapture *capture, int microphone, double start_seconds, double seconds) {
+    @autoreleasepool {
+        HushpinCaptureSession *session = (__bridge HushpinCaptureSession *)capture->session;
+        double rate = microphone ? 24000 : 48000;
+        AVAudioFormat *format = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:rate channels:microphone ? 1 : 2 interleaved:NO];
+        AVAssetWriterInput *input = microphone ? session.microphoneInput : session.systemInput;
+        AVAudioFrameCount frames = (AVAudioFrameCount)(rate / 10);
+        for (int i = 0; i < (int)llround(seconds * 10); i++) {
+            AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
+            buffer.frameLength = frames;
+            for (AVAudioChannelCount channel = 0; channel < format.channelCount; channel++) for (AVAudioFrameCount f = 0; f < frames; f++) buffer.floatChannelData[channel][f] = 0.1f * sinf(f * 0.05f);
+            CMSampleBufferRef sample = NULL;
+            CMAudioSampleBufferCreateWithPacketDescriptions(kCFAllocatorDefault, NULL, false, NULL, NULL, format.formatDescription, frames, CMTimeMakeWithSeconds(start_seconds + i / 10.0, 48000), NULL, &sample);
+            CMSampleBufferSetDataBufferFromAudioBufferList(sample, kCFAllocatorDefault, kCFAllocatorDefault, 0, buffer.audioBufferList);
+            for (int wait = 0; wait < 1000 && !input.readyForMoreMediaData; wait++) usleep(1000); // real time is slower than this loop
+            dispatch_sync(session.writerQueue, ^{ [session appendSample:sample type:microphone ? SCStreamOutputTypeMicrophone : SCStreamOutputTypeAudio]; });
+            CFRelease(sample);
+        }
+    }
+}
+
+void hushpin_capture_test_fail(HushpinCapture *capture, const char *message, int stream_ended) {
+    HushpinCaptureSession *session = (__bridge HushpinCaptureSession *)capture->session;
+    if (stream_ended) [session stream:session.stream didStopWithError:[NSError errorWithDomain:@"test" code:1 userInfo:@{ NSLocalizedDescriptionKey: @(message) }]];
+    else [session markFailure:@(message)];
 }
 
 int hushpin_capture_stop(HushpinCapture *capture, char *error_buffer, size_t error_buffer_len) {
@@ -493,6 +689,18 @@ int hushpin_capture_stop(HushpinCapture *capture, char *error_buffer, size_t err
     }
 }
 
+int hushpin_capture_copy_failure(HushpinCapture *capture, char *buffer, size_t length) {
+    @autoreleasepool {
+        NSString *failure = [(__bridge HushpinCaptureSession *)capture->session copyFailure];
+        copy_string(buffer, length, failure);
+        return failure != nil;
+    }
+}
+
+int hushpin_capture_microphone_status(HushpinCapture *capture, char *device, size_t device_len, char *problem, size_t problem_len) {
+    return [(__bridge HushpinCaptureSession *)capture->session copyMicrophoneDevice:device length:device_len problem:problem length:problem_len];
+}
+
 int hushpin_capture_state(HushpinCapture *capture) { return [(__bridge HushpinCaptureSession *)capture->session captureState]; }
 
 int hushpin_capture_microphone_available(HushpinCapture *capture) { return [(__bridge HushpinCaptureSession *)capture->session microphoneAvailable]; }
@@ -502,3 +710,41 @@ long long hushpin_capture_live_chunks_ready(HushpinCapture *capture) { return [(
 int hushpin_capture_live_failed(HushpinCapture *capture) { return [(__bridge HushpinCaptureSession *)capture->session liveFailed]; }
 
 void hushpin_capture_deinit(HushpinCapture *capture) { if (capture) { CFBridgingRelease(capture->session); free(capture); } }
+
+// System sleep. IORegisterForSystemPower delivers on our own queue; the callback only records the request.
+// Sleep is acknowledged once the owner has closed the audio files, or after a fallback well inside the
+// OS's 30-second limit. Shutdown and restart arrive as SIGTERM/SIGHUP instead, so they are handled by the CLI.
+static io_connect_t power_root = MACH_PORT_NULL;
+static atomic_int power_sleep_requested;
+static atomic_long power_pending_notification; // 0 when none
+static const int64_t kSleepAcknowledgeFallbackNs = 20 * NSEC_PER_SEC;
+
+static void power_allow_pending(void) {
+    long notification = atomic_exchange(&power_pending_notification, 0);
+    if (notification != 0) IOAllowPowerChange(power_root, notification);
+}
+
+static void power_callback(void *refcon, io_service_t service, natural_t type, void *argument) {
+    if (type == kIOMessageCanSystemSleep) {
+        IOAllowPowerChange(power_root, (long)argument);
+    } else if (type == kIOMessageSystemWillSleep) {
+        atomic_store(&power_pending_notification, (long)argument);
+        atomic_store(&power_sleep_requested, 1);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kSleepAcknowledgeFallbackNs), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ power_allow_pending(); });
+    }
+}
+
+void hushpin_power_watch_start(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        IONotificationPortRef port = NULL;
+        io_object_t notifier = 0;
+        power_root = IORegisterForSystemPower(NULL, &port, power_callback, &notifier);
+        if (power_root == MACH_PORT_NULL) return;
+        IONotificationPortSetDispatchQueue(port, dispatch_queue_create("com.hushpin.power", DISPATCH_QUEUE_SERIAL));
+    });
+}
+
+int hushpin_power_sleep_requested(void) { return atomic_load(&power_sleep_requested); }
+
+void hushpin_power_allow_sleep(void) { power_allow_pending(); }

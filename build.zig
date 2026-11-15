@@ -51,4 +51,5 @@ fn addMacCaptureBridge(step: *std.Build.Step.Compile, b: *std.Build) void {
     step.root_module.linkFramework("ScreenCaptureKit", .{});
     step.root_module.linkFramework("CoreAudio", .{});
     step.root_module.linkFramework("CoreMedia", .{});
+    step.root_module.linkFramework("IOKit", .{});
 }

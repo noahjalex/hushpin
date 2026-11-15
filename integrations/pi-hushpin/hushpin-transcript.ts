@@ -103,7 +103,7 @@ export async function queryHushpinTranscript(directory: string, query: Transcrip
 	}
 	if (source === "live" && snapshot.live === "disabled") warnings.push("Live transcription is disabled; run hushpin finish outside Pi after capture stops.");
 	return {
-		session: snapshot.session_id, capture: snapshot.capture, live: snapshot.live, source,
+		session: snapshot.session_id, capture: snapshot.capture, stop_reason: snapshot.stop_reason ?? null, live: snapshot.live, source,
 		transcript_through: timed ? formatTranscriptTimestamp(throughMs) : null,
 		lag_s: source === "final" ? 0 : snapshot.pending_audio_ms / 1000,
 		owner_alive, capture_error: snapshot.capture_error, live_error: snapshot.live_error, final_error: snapshot.final_error,

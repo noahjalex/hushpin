@@ -10,6 +10,8 @@ pub const CaptureState = enum { starting, recording, stopping, stopped, failed }
 pub const MicrophoneState = enum { available, unavailable };
 pub const LiveState = enum { disabled, running, draining, complete, failed };
 pub const FinalState = enum { pending, running, complete, failed };
+/// Why capture ended. `system_sleep` recordings are not resumed after wake.
+pub const StopReason = enum { requested, interrupted, terminated, capture_failed, system_sleep, duration_elapsed };
 
 pub const StageError = struct {
     message: []const u8,
@@ -47,6 +49,9 @@ pub const SessionSnapshot = struct {
     microphone: MicrophoneState = .unavailable,
     live: LiveState = .disabled,
     final: FinalState = .pending,
+    stop_reason: ?StopReason = null,
+    /// Followed default microphone, by name.
+    microphone_device: ?[]const u8 = null,
 
     live_chunk_ms: u64 = 0,
     live_model: ?[]const u8 = null,
@@ -57,7 +62,12 @@ pub const SessionSnapshot = struct {
     pending_audio_ms: u64 = 0,
 
     artifacts: Artifacts = .{},
+    /// The first capture failure; never replaced by later cleanup errors.
     capture_error: ?StageError = null,
+    /// Problems while stopping or closing files, kept separate from `capture_error`.
+    cleanup_error: ?StageError = null,
+    /// A failed or unavailable microphone switch. Sample loss itself shows as `microphone=unavailable`.
+    microphone_error: ?StageError = null,
     live_error: ?StageError = null,
     final_error: ?StageError = null,
 

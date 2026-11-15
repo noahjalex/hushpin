@@ -48,7 +48,7 @@ Recordings and transcripts live in `~/.local/share/hushpin`. Set `HUSHPIN_DATA_D
 ## commands
 
 ```sh
-hushpin record                         # record; press Return or Ctrl-C to stop
+hushpin record                         # record; press Return on an empty line or Ctrl-C to stop
 hushpin record --live                  # also transcribe as you go; text may have mistakes
 hushpin record --live --chunk-seconds 5 --live-model /path/to/model.bin # set chunk length and model
 hushpin capture 10                     # record for 10 seconds
@@ -66,3 +66,14 @@ hushpin cleanup -s 1                  # delete recording 1's audio, keeping the 
 ```
 
 `-s 1` picks recording 1 from `hushpin list`; numbers change when you add recordings. Commands that take `-s N` also accept a recording ID (`recording-…`) or its folder path. Output filenames are relative to your current folder.
+
+## stopping and interruptions
+
+- Press Return on an empty line or Ctrl-C to stop. Other typed text is ignored with a hint (Ctrl-U clears the line). `retry` retries failed live transcription.
+- If stdin closes, recording continues; stop it with Ctrl-C or `kill PID` (SIGTERM).
+- When stopping, Hushpin closes the audio files first, then finishes live transcription and reports what is left. Press Ctrl-C again to skip the rest; unprocessed chunks stay in `audio/live`, and `hushpin finish` still makes the full transcript. A live chunk command that runs over 2 minutes is stopped.
+- If the microphone switches, disappears, or fails to switch, Hushpin says so and keeps recording system audio. The microphone track is filled with silence until audio returns, so both tracks stay aligned.
+- If capture fails, Hushpin closes the audio it has, prints the first error, and exits 1. `session.json` keeps that error in `capture_error`; problems while closing files go in `cleanup_error`.
+- When the Mac sleeps, the recording ends (`stop_reason: system_sleep`) and does not resume after wake. Sleep waits up to 20 seconds while the audio files close. Locking the screen is not treated as sleep.
+- Shutdown, restart, and closing the terminal (SIGTERM or SIGHUP) close the audio files and skip remaining live transcription. Closing the audio files has fixed limits (15 s to stop capture, 15 s to flush queued audio, 30 s to close the files).
+- Power loss, a forced shutdown, or `kill -9` skip all cleanup. Audio already written usually stays on disk, but the files may not be closed properly, so recovery isn't guaranteed.
