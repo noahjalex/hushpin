@@ -233,7 +233,7 @@ pub fn writeLiveTranscript(out: *std.Io.Writer, session_id: []const u8, revision
 }
 
 fn writeTimestamp(out: *std.Io.Writer, ms: u64) !void {
-    try out.print("{d:0>2}:{d:0>2}.{d:0>3}", .{ ms / 60_000, ms / 1000 % 60, ms % 1000 });
+    try out.print("{d:0>2}:{d:0>2}.{d:0>3}", .{ ms / 60_000, (ms / 1000) % 60, ms % 1000 });
 }
 
 /// Parses the `revision=N` from a live transcript header.

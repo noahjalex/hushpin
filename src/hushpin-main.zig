@@ -1,12 +1,22 @@
 const std = @import("std");
 const core = @import("hushpin_core");
-const c = @cImport({
-    @cInclude("poll.h");
-    @cInclude("stdio.h");
-    @cInclude("unistd.h");
-    @cInclude("sys/stat.h");
-    @cInclude("time.h");
-});
+
+const Tm = extern struct {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+    tm_gmtoff: c_long,
+    tm_zone: ?[*:0]u8,
+};
+
+extern "c" fn localtime_r(timer: *const std.c.time_t, result: *Tm) ?*Tm;
+extern "c" fn mktime(tm: *Tm) std.c.time_t;
 
 const Cli = struct {
     rc: *core.RecordingCore,
@@ -19,7 +29,7 @@ const Cli = struct {
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
-    _ = c.umask(0o077); // recordings and transcripts are private, including files AVAssetWriter creates
+    _ = std.c.umask(0o077); // recordings and transcripts are private, including files AVAssetWriter creates
 
     const all_args = try init.minimal.args.toSlice(init.arena.allocator());
     if (all_args.len < 2) return usage();
@@ -194,10 +204,10 @@ fn waitForStop(cli: *Cli, session: *core.Session, read_stdin: bool, deadline: ?s
             cli.io.sleep(.fromMilliseconds(200), .awake) catch {};
             continue;
         }
-        var poll_fd: c.struct_pollfd = .{ .fd = c.STDIN_FILENO, .events = c.POLLIN, .revents = 0 };
-        if (c.poll(&poll_fd, 1, 200) <= 0) continue; // timeout or EINTR from a signal
+        var poll_fd: [1]std.c.pollfd = .{.{ .fd = std.c.STDIN_FILENO, .events = std.c.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&poll_fd, 1, 200) <= 0) continue; // timeout or EINTR from a signal
         var bytes: [256]u8 = undefined;
-        const count = c.read(c.STDIN_FILENO, &bytes, bytes.len);
+        const count = std.c.read(std.c.STDIN_FILENO, &bytes, bytes.len);
         if (count < 0) {
             if (std.posix.errno(count) == .INTR or std.posix.errno(count) == .AGAIN) continue;
             stdin_open = false;
@@ -423,10 +433,10 @@ test "submitted lines stop, retry, or are explained, including partial and overl
     try std.testing.expectEqual(LineCommand.unknown, reader.push('\n').?); // overlong never stops by truncation
 }
 
-fn localTime(ns: i96) c.struct_tm {
-    const seconds: c.time_t = @intCast(@divFloor(ns, std.time.ns_per_s));
-    var tm: c.struct_tm = undefined;
-    _ = c.localtime_r(&seconds, &tm);
+fn localTime(ns: i96) Tm {
+    const seconds: std.c.time_t = @intCast(@divFloor(ns, std.time.ns_per_s));
+    var tm: Tm = undefined;
+    _ = localtime_r(&seconds, &tm);
     return tm;
 }
 
@@ -440,7 +450,7 @@ fn writeRecordingLine(out: *std.Io.Writer, number: usize, files: core.RecordingF
     yesterday.tm_mday -= 1;
     yesterday.tm_hour = 12; // ponytail: noon avoids DST edges when normalizing
     yesterday.tm_isdst = -1;
-    _ = c.mktime(&yesterday);
+    _ = mktime(&yesterday);
 
     try out.print("{d}. ", .{number});
     if (started.tm_year == now.tm_year and started.tm_yday == now.tm_yday) {
@@ -498,14 +508,14 @@ fn usage() !void {
 }
 
 fn localNs(year: c_int, month: c_int, day: c_int, hour: c_int, minute: c_int) i96 {
-    var tm = std.mem.zeroes(c.struct_tm);
+    var tm = std.mem.zeroes(Tm);
     tm.tm_year = year - 1900;
     tm.tm_mon = month - 1;
     tm.tm_mday = day;
     tm.tm_hour = hour;
     tm.tm_min = minute;
     tm.tm_isdst = -1;
-    return @as(i96, c.mktime(&tm)) * std.time.ns_per_s;
+    return @as(i96, mktime(&tm)) * std.time.ns_per_s;
 }
 
 fn expectLine(expected: []const u8, files: core.RecordingFiles, now_ns: i96) !void {

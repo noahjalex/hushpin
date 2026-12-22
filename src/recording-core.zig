@@ -3,9 +3,41 @@
 const std = @import("std");
 pub const processing = @import("audio-processing.zig");
 pub const state = @import("session-state.zig");
-const c = @cImport({
-    @cInclude("mac-audio-capture.h");
-});
+const c = struct {
+    const HushpinCapture = opaque {};
+    const HUSHPIN_CAPTURE_FAILED: c_int = 3;
+
+    extern "c" fn hushpin_capture_start(
+        system_path: [*:0]const u8,
+        microphone_path: [*:0]const u8,
+        log_path: [*:0]const u8,
+        live_chunk_dir: ?[*:0]const u8,
+        live_chunk_seconds: f64,
+        error_buffer: [*]u8,
+        error_buffer_len: usize,
+    ) ?*HushpinCapture;
+    extern "c" fn hushpin_capture_stop(capture: *HushpinCapture, error_buffer: [*]u8, error_buffer_len: usize) c_int;
+    extern "c" fn hushpin_capture_state(capture: *HushpinCapture) c_int;
+    extern "c" fn hushpin_capture_copy_failure(capture: *HushpinCapture, buffer: [*]u8, length: usize) c_int;
+    extern "c" fn hushpin_capture_microphone_status(capture: *HushpinCapture, device: [*]u8, device_len: usize, problem: [*]u8, problem_len: usize) c_int;
+    extern "c" fn hushpin_capture_microphone_available(capture: *HushpinCapture) c_int;
+    extern "c" fn hushpin_capture_live_chunks_ready(capture: *HushpinCapture) c_longlong;
+    extern "c" fn hushpin_capture_live_failed(capture: *HushpinCapture) c_int;
+    extern "c" fn hushpin_capture_deinit(capture: *HushpinCapture) void;
+    extern "c" fn hushpin_capture_test_start(
+        system_path: [*:0]const u8,
+        microphone_path: [*:0]const u8,
+        log_path: [*:0]const u8,
+        live_chunk_dir: ?[*:0]const u8,
+        live_chunk_seconds: f64,
+        error_buffer: [*]u8,
+        error_buffer_len: usize,
+    ) ?*HushpinCapture;
+    extern "c" fn hushpin_capture_test_feed(capture: *HushpinCapture, microphone: c_int, start_seconds: f64, seconds: f64) void;
+    extern "c" fn hushpin_capture_test_fail(capture: *HushpinCapture, message: [*:0]const u8, stream_ended: c_int) void;
+    extern "c" fn hushpin_power_sleep_requested() c_int;
+    extern "c" fn hushpin_power_allow_sleep() void;
+};
 
 pub const Allocator = std.mem.Allocator;
 /// Tests run the native capture session without ScreenCaptureKit and feed it synthetic audio.
@@ -173,11 +205,11 @@ pub fn startSession(core: *RecordingCore, options: SessionOptions) !StartResult 
 
     var error_buffer: [512:0]u8 = @splat(0);
     const seconds = @as(f64, @floatFromInt(options.live_chunk_ms)) / 1000;
-    const system_z = try gpa.dupeZ(u8, session.system_path);
+    const system_z = try gpa.dupeSentinel(u8, session.system_path, 0);
     defer gpa.free(system_z);
-    const microphone_z = try gpa.dupeZ(u8, session.microphone_path);
+    const microphone_z = try gpa.dupeSentinel(u8, session.microphone_path, 0);
     defer gpa.free(microphone_z);
-    const log_z = try gpa.dupeZ(u8, log_path);
+    const log_z = try gpa.dupeSentinel(u8, log_path, 0);
     defer gpa.free(log_z);
     session.capture = startNativeCapture(system_z, microphone_z, log_z, if (live_dir) |path| path.ptr else null, seconds, &error_buffer, error_buffer.len) orelse {
         const message = std.mem.sliceTo(&error_buffer, 0);

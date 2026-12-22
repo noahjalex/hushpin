@@ -23,7 +23,8 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(cli);
     const app_executable = b.addInstallFile(cli.getEmittedBin(), "Hushpin.app/Contents/MacOS/hushpin");
     const app_info = b.addInstallFile(b.path("Info.plist"), "Hushpin.app/Contents/Info.plist");
-    const sign_app = b.addSystemCommand(&.{ "codesign", "--force", "--sign", "-", b.getInstallPath(.prefix, "Hushpin.app") });
+    const sign_app = b.addSystemCommand(&.{ "codesign", "--force", "--sign", "-" });
+    sign_app.addDirectoryArg2(.{ .relative = .{ .base = .install_prefix, .sub_path = "Hushpin.app" } }, .{});
     sign_app.step.dependOn(&app_executable.step);
     sign_app.step.dependOn(&app_info.step);
     b.getInstallStep().dependOn(&sign_app.step);
