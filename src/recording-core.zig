@@ -3,45 +3,9 @@
 const std = @import("std");
 pub const processing = @import("audio-processing.zig");
 pub const state = @import("session-state.zig");
-const c = struct {
-    const HushpinCapture = opaque {};
-    const HUSHPIN_CAPTURE_FAILED: c_int = 3;
-
-    extern "c" fn hushpin_capture_start(
-        system_path: [*:0]const u8,
-        microphone_path: [*:0]const u8,
-        log_path: [*:0]const u8,
-        live_chunk_dir: ?[*:0]const u8,
-        live_chunk_seconds: f64,
-        error_buffer: [*]u8,
-        error_buffer_len: usize,
-    ) ?*HushpinCapture;
-    extern "c" fn hushpin_capture_stop(capture: *HushpinCapture, error_buffer: [*]u8, error_buffer_len: usize) c_int;
-    extern "c" fn hushpin_capture_state(capture: *HushpinCapture) c_int;
-    extern "c" fn hushpin_capture_copy_failure(capture: *HushpinCapture, buffer: [*]u8, length: usize) c_int;
-    extern "c" fn hushpin_capture_microphone_status(capture: *HushpinCapture, device: [*]u8, device_len: usize, problem: [*]u8, problem_len: usize) c_int;
-    extern "c" fn hushpin_capture_microphone_available(capture: *HushpinCapture) c_int;
-    extern "c" fn hushpin_capture_live_chunks_ready(capture: *HushpinCapture) c_longlong;
-    extern "c" fn hushpin_capture_live_failed(capture: *HushpinCapture) c_int;
-    extern "c" fn hushpin_capture_deinit(capture: *HushpinCapture) void;
-    extern "c" fn hushpin_capture_test_start(
-        system_path: [*:0]const u8,
-        microphone_path: [*:0]const u8,
-        log_path: [*:0]const u8,
-        live_chunk_dir: ?[*:0]const u8,
-        live_chunk_seconds: f64,
-        error_buffer: [*]u8,
-        error_buffer_len: usize,
-    ) ?*HushpinCapture;
-    extern "c" fn hushpin_capture_test_feed(capture: *HushpinCapture, microphone: c_int, start_seconds: f64, seconds: f64) void;
-    extern "c" fn hushpin_capture_test_fail(capture: *HushpinCapture, message: [*:0]const u8, stream_ended: c_int) void;
-    extern "c" fn hushpin_power_sleep_requested() c_int;
-    extern "c" fn hushpin_power_allow_sleep() void;
-};
+pub const capture_backend = @import("capture-backend.zig");
 
 pub const Allocator = std.mem.Allocator;
-/// Tests run the native capture session without ScreenCaptureKit and feed it synthetic audio.
-const startNativeCapture = if (@import("builtin").is_test) c.hushpin_capture_test_start else c.hushpin_capture_start;
 const Io = std.Io;
 
 pub const AudioTracks = processing.AudioTracks;
@@ -111,6 +75,7 @@ pub const RecordingCore = struct {
     io: Io,
     /// Absolute.
     data_dir: []u8,
+    backend: capture_backend.Backend = capture_backend.defaultBackend(),
 };
 
 /// Initializes an independent Hushpin data root.
@@ -211,7 +176,14 @@ pub fn startSession(core: *RecordingCore, options: SessionOptions) !StartResult 
     defer gpa.free(microphone_z);
     const log_z = try gpa.dupeSentinel(u8, log_path, 0);
     defer gpa.free(log_z);
-    session.capture = startNativeCapture(system_z, microphone_z, log_z, if (live_dir) |path| path.ptr else null, seconds, &error_buffer, error_buffer.len) orelse {
+    const start_fn = if (@import("builtin").is_test) core.backend.testStart else core.backend.start;
+    session.capture = start_fn(gpa, io, .{
+        .system_path = system_z,
+        .microphone_path = microphone_z,
+        .log_path = log_z,
+        .live_chunk_dir = live_dir,
+        .live_chunk_seconds = seconds,
+    }, &error_buffer) orelse {
         const message = std.mem.sliceTo(&error_buffer, 0);
         std.debug.print("hushpin capture failed to start: {s}\n", .{message});
         var edit = try state.beginEdit(gpa, io, session.directory);
@@ -222,7 +194,7 @@ pub fn startSession(core: *RecordingCore, options: SessionOptions) !StartResult 
         try edit.commit();
         return error.CaptureStartFailed;
     };
-    errdefer c.hushpin_capture_deinit(session.capture);
+    errdefer session.capture.deinit();
     {
         var edit = try state.beginEdit(gpa, io, session.directory);
         defer edit.deinit();
@@ -245,13 +217,13 @@ pub fn startSession(core: *RecordingCore, options: SessionOptions) !StartResult 
 
 /// True once native capture failed. The owner should then call `stopSession` to close the retained audio.
 pub fn captureFailed(session: *Session) bool {
-    return c.hushpin_capture_state(session.capture) == c.HUSHPIN_CAPTURE_FAILED;
+    return session.capture.state() == .failed;
 }
 
-/// True once macOS announced it will sleep. The owner should end the recording; sleep proceeds once
-/// `stopSession` has closed the audio files (or after a 20-second fallback).
+/// True once the OS announced it will sleep. The owner should end the recording; sleep proceeds once
+/// `stopSession` has closed the audio files (or after the OS/fallback deadline).
 pub fn sleepRequested() bool {
-    return c.hushpin_power_sleep_requested() != 0;
+    return capture_backend.defaultBackend().sleepRequested();
 }
 
 /// Stops capture and closes the audio files, publishes capture=stopped or failed (keeping the first failure),
@@ -268,9 +240,9 @@ pub fn stopSession(session: *Session, options: StopOptions) !CaptureResult {
         if (!failed_before) session.editCapture(.stopping, null) catch |err| reportPublishError(err);
 
         session.native_stopped = true;
-        if (c.hushpin_capture_stop(session.capture, &session.cleanup_error_buffer, session.cleanup_error_buffer.len) != 0) session.has_cleanup_error = true;
-        session.has_capture_error = c.hushpin_capture_copy_failure(session.capture, &session.capture_error_buffer, session.capture_error_buffer.len) != 0;
-        c.hushpin_power_allow_sleep(); // audio is closed (or gave up); a pending sleep may proceed
+        if (session.capture.stop(&session.cleanup_error_buffer)) session.has_cleanup_error = true;
+        session.has_capture_error = session.capture.copyFailure(&session.capture_error_buffer);
+        session.core.backend.allowSleep(); // audio is closed (or gave up); a pending sleep may proceed
     }
 
     session.monitor_stop.store(true, .release);
@@ -305,7 +277,7 @@ pub fn stopSession(session: *Session, options: StopOptions) !CaptureResult {
     defer snapshot.deinit();
     session.owner_lock.release(io);
     session.owner_released = true;
-    const pending: u64 = if (session.live) |*live| @as(u64, @intCast(c.hushpin_capture_live_chunks_ready(session.capture))) -| live.processed.load(.acquire) else 0;
+    const pending: u64 = if (session.live) |*live| session.capture.liveChunksReady() -| live.processed.load(.acquire) else 0;
     session.result = .{
         .tracks = .{ .system_path = session.system_path, .microphone_path = session.microphone_path },
         .capture = snapshot.value.capture,
@@ -338,7 +310,7 @@ pub fn deinitSession(session: *Session) void {
     session.releaseRootLock();
     if (!session.owner_released) session.owner_lock.release(session.core.io);
 
-    c.hushpin_capture_deinit(session.capture);
+    session.capture.deinit();
     if (session.live) |*live| live.deinit();
     gpa.free(session.system_path);
     gpa.free(session.microphone_path);
@@ -350,7 +322,7 @@ pub fn deinitSession(session: *Session) void {
 pub const Session = struct {
     core: *RecordingCore,
     directory: []u8,
-    capture: *c.HushpinCapture = undefined,
+    capture: capture_backend.CaptureSession = undefined,
     system_path: []u8 = &.{},
     microphone_path: []u8 = &.{},
     root_lock: ?std.Io.File = null,
@@ -433,13 +405,13 @@ pub const Session = struct {
 
         while (!session.monitor_stop.load(.acquire)) : (io.sleep(.fromMilliseconds(250), .awake) catch {}) {
             polls +|= 1;
-            const microphone: state.MicrophoneState = if (c.hushpin_capture_microphone_available(session.capture) != 0) .available else .unavailable;
-            const has_problem = c.hushpin_capture_microphone_status(session.capture, &device, device.len, &problem, problem.len) != 0;
+            const microphone: state.MicrophoneState = if (session.capture.microphoneAvailable()) .available else .unavailable;
+            const has_problem = session.capture.microphoneStatus(&device, &problem);
             const device_name = std.mem.sliceTo(&device, 0);
             const problem_text = std.mem.sliceTo(&problem, 0);
             const status_changed = !std.mem.eql(u8, device_name, std.mem.sliceTo(&last_device, 0)) or !std.mem.eql(u8, problem_text, std.mem.sliceTo(&last_problem, 0));
             const capture_failed = captureFailed(session);
-            const pending: ?u64 = if (session.live) |*live| live.pendingMs(@intCast(c.hushpin_capture_live_chunks_ready(session.capture))) else null;
+            const pending: ?u64 = if (session.live) |*live| live.pendingMs(session.capture.liveChunksReady()) else null;
             const report_failure = capture_failed and !failure_reported;
 
             // A device switch is only reported here; sample loss below is what confirms the microphone is gone.
@@ -456,7 +428,7 @@ pub const Session = struct {
             if (microphone == last_microphone and !status_changed and std.meta.eql(pending, last_pending) and !report_failure) continue;
 
             var failure: [512:0]u8 = @splat(0);
-            if (report_failure) _ = c.hushpin_capture_copy_failure(session.capture, &failure, failure.len);
+            if (report_failure) _ = session.capture.copyFailure(&failure);
             var edit = state.beginEdit(session.core.allocator, io, session.directory) catch |err| {
                 reportPublishError(err);
                 continue;
@@ -491,7 +463,7 @@ pub const Session = struct {
     fn drainLive(session: *Session, options: StopOptions) void {
         const io = session.core.io;
         const live = &session.live.?;
-        const ready: u64 = @intCast(c.hushpin_capture_live_chunks_ready(session.capture));
+        const ready: u64 = session.capture.liveChunksReady();
         var last_report = Io.Clock.awake.now(io);
 
         while (!session.live_done.load(.acquire)) : (io.sleep(.fromMilliseconds(100), .awake) catch {}) {
@@ -512,7 +484,7 @@ pub const Session = struct {
 
     /// Publishes that live transcription stopped early. Unprocessed chunks stay on disk; nothing is marked complete.
     fn deferLive(session: *Session) void {
-        const left = @as(u64, @intCast(c.hushpin_capture_live_chunks_ready(session.capture))) -| session.live.?.processed.load(.acquire);
+        const left = session.capture.liveChunksReady() -| session.live.?.processed.load(.acquire);
         var buffer: [160]u8 = undefined;
         const message = std.fmt.bufPrint(&buffer, "live transcription deferred with {d} chunk(s) left on disk; run hushpin finish for the full transcript", .{left}) catch "live transcription deferred";
         session.editLive(.failed, .{ .message = message, .retryable = false });
@@ -526,14 +498,14 @@ pub const Session = struct {
         live.cancel = &session.live_cancel;
 
         while (true) {
-            if (c.hushpin_capture_live_failed(session.capture) != 0) {
+            if (session.capture.liveFailed()) {
                 session.editLive(.failed, .{ .message = "a live chunk could not be written; see recording.log. Durable audio is intact.", .retryable = false });
                 return;
             }
             if (session.live_cancel.load(.acquire)) return session.deferLive();
 
             const closed = session.capture_closed.load(.acquire); // read before the count so the final chunk is included
-            const ready: u64 = @intCast(c.hushpin_capture_live_chunks_ready(session.capture));
+            const ready: u64 = session.capture.liveChunksReady();
             live.processReady(ready) catch |err| {
                 if (session.live_cancel.load(.acquire)) return session.deferLive();
                 session.editLive(.failed, .{ .message = @errorName(err), .retryable = true });
@@ -1186,9 +1158,9 @@ test "a missing microphone does not block system audio, and late microphone audi
     const session = (try startSession(&core, .{})).started;
     defer deinitSession(session);
 
-    c.hushpin_capture_test_feed(session.capture, 0, 0, 3); // no microphone for the first 3 s
-    c.hushpin_capture_test_feed(session.capture, 1, 3, 2);
-    c.hushpin_capture_test_feed(session.capture, 0, 3, 2);
+    session.capture.testFeed(false, 0, 3); // no microphone for the first 3 s
+    session.capture.testFeed(true, 3, 2);
+    session.capture.testFeed(false, 3, 2);
     const result = try stopSession(session, .{});
     try testing.expectEqual(CaptureState.stopped, result.capture);
     try testing.expect(result.capture_error == null and result.cleanup_error == null);
@@ -1206,9 +1178,9 @@ test "capture failure keeps the first error through repeated cleanup and never b
     const session = (try startSession(&core, .{})).started;
     defer deinitSession(session);
 
-    c.hushpin_capture_test_feed(session.capture, 0, 0, 1.5);
-    c.hushpin_capture_test_fail(session.capture, "Failed to find any displays or windows to capture", 1);
-    c.hushpin_capture_test_fail(session.capture, "Failed to stop a stream that is already stopped or does not exist", 0);
+    session.capture.testFeed(false, 0, 1.5);
+    session.capture.testFail("Failed to find any displays or windows to capture", true);
+    session.capture.testFail("Failed to stop a stream that is already stopped or does not exist", false);
     try testing.expect(captureFailed(session));
 
     const first = "Failed to find any displays or windows to capture";
@@ -1251,8 +1223,8 @@ fn testLiveSession(core: *RecordingCore, transcribe: @FieldType(LiveProcessor, "
     defer testing.allocator.free(model);
     const session = (try startSession(core, .{ .live = true, .live_chunk_ms = 1000, .live_model_path = model })).started;
     session.live.?.transcribe = transcribe; // before any chunk is ready
-    c.hushpin_capture_test_feed(session.capture, 1, 0, 3.6);
-    c.hushpin_capture_test_feed(session.capture, 0, 0, 3.6);
+    session.capture.testFeed(true, 0, 3.6);
+    session.capture.testFeed(false, 0, 3.6);
     return session;
 }
 
@@ -1291,4 +1263,8 @@ test "a normal stop drains healthy live transcription including the final partia
     var snapshot = try getSession(&core, session.directory);
     defer snapshot.deinit();
     try testing.expectEqual(@as(u64, 4), snapshot.value.live_chunks_processed);
+}
+
+test {
+    _ = @import("capture-linux.zig");
 }

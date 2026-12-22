@@ -63,7 +63,10 @@ fn explainAndExit(cli: *Cli, err: anyerror) noreturn {
         error.SessionActive => fail("That session is still owned by a capture or processing process.\n", .{}),
         error.SessionNotFound => fail("No such session. Run hushpin list.\n", .{}),
         error.UnownedSessionDirectory => fail("Not a Hushpin-owned session under {s}.\n", .{cli.rc.data_dir}),
-        error.CaptureStartFailed => fail("Capture did not start. Check microphone and screen-recording permission.\n", .{}),
+        error.CaptureStartFailed => if (@import("builtin").os.tag == .macos)
+            fail("Capture did not start. Check microphone and screen-recording permission.\n", .{})
+        else
+            fail("Capture did not start. Check that PipeWire (`pw-cat`) or PulseAudio (`parec`) is running and audio devices are available.\n", .{}),
         error.Usage => {
             usage() catch {};
             std.process.exit(2);
@@ -233,7 +236,7 @@ fn waitForStop(cli: *Cli, session: *core.Session, read_stdin: bool, deadline: ?s
 fn stopAndReport(session: *core.Session, reason: core.StopReason) !void {
     switch (reason) {
         .capture_failed => std.debug.print("Capture failed; closing the retained audio files...\n", .{}),
-        .system_sleep => std.debug.print("The Mac is going to sleep; ending the recording and closing the audio files...\n", .{}),
+        .system_sleep => std.debug.print("The system is going to sleep; ending the recording and closing the audio files...\n", .{}),
         .terminated => std.debug.print("Termination requested; closing the audio files...\n", .{}),
         else => std.debug.print("Stopping capture and closing the audio files...{s}\n", .{if (session.live != null) " Press Ctrl-C to skip remaining live transcription." else ""}),
     }
